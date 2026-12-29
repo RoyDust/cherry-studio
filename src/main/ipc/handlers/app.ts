@@ -65,7 +65,8 @@ export const appHandlers: IpcHandlersFor<typeof appRequestSchemas> = {
     workspaceEnvironmentCleanupService.cleanSafeEnvironments(environmentIds),
   'app.local_storage.remove_orphan_directory': async ({ path: targetPath, pluginId, providerId }) =>
     storageRemovalService.removeOrphanDirectory(targetPath, pluginId, providerId),
-
+  'app.local_storage.remove_cloned_repo': async ({ path: targetPath, pluginId, providerId, confirmLocalWork }) =>
+    storageRemovalService.removeClonedRepo(targetPath, pluginId, providerId, confirmLocalWork),
   'app.relaunch': async () => application.relaunch(),
   'app.path.resolve': async (filePath) => path.resolve(untildify(filePath)),
   'app.path.is_inside': async ({ childPath, parentPath }) => isSameOrInside(childPath, parentPath),

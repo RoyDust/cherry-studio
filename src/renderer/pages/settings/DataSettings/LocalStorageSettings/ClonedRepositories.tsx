@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, FolderOpen } from 'lucide-react'
+import { ChevronDown, ChevronUp, FolderOpen, Trash2 } from 'lucide-react'
 import type React from 'react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -11,6 +11,7 @@ import type { LocalStorageOverview } from '@shared/types/localStorage'
 import type { LocalStorageClonedRepo } from '@shared/types/localStorage'
 
 import { formatBytes, shortenHome, handleOpenPath } from './storageDisplay'
+import { type LocalStorageReleaseTarget } from './WorkspaceEnvironmentReleaseModal'
 export function ClonedRepositories({
   color,
   overview,
@@ -20,7 +21,8 @@ export function ClonedRepositories({
   rowClass,
   actionsClass,
   onHover,
-  refreshTick
+  refreshTick,
+  openReleaseModal
 }: {
   color: string
   overview: LocalStorageOverview | null
@@ -31,6 +33,7 @@ export function ClonedRepositories({
   actionsClass: string
   onHover: (key: 'repos' | null) => void
   refreshTick: number
+  openReleaseModal: (target: LocalStorageReleaseTarget) => void
 }) {
   const { t } = useTranslation()
   const [repos, setRepos] = useState<LocalStorageClonedRepo[] | null>(null)
@@ -156,6 +159,18 @@ export function ClonedRepositories({
                         aria-label={t('common.open')}
                         onClick={() => handleOpenPath(repo.path)}>
                         <FolderOpen className="size-4" />
+                      </Button>
+                    </Tooltip>
+                    <Tooltip content={t('settings.data.local_storage.action.remove')} asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        className="size-8 text-muted-foreground hover:text-destructive focus-visible:text-destructive"
+                        aria-label={t('settings.data.local_storage.action.remove')}
+                        disabled={repo.inUse}
+                        onClick={() => openReleaseModal({ kind: 'repo', repo })}>
+                        <Trash2 className="size-4" />
                       </Button>
                     </Tooltip>
                   </div>

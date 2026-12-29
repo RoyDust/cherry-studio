@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type * as CherryStudioUiModule from '@cherrystudio/ui'
 import { popup } from '@renderer/services/popup'
 import { toast } from '@renderer/services/toast'
+import { localStorageErrorCodes } from '@shared/ipc/errors/localStorage'
+import { WorkspaceEnvironmentErrorCode } from '@shared/ipc/errors/workspaceEnvironment'
 
 import type * as LegacyV1BrowserDataModule from '../legacyV1BrowserData'
 
@@ -351,6 +353,9 @@ describe('LocalStorageSettings', () => {
     })
     expect(navigateMock).not.toHaveBeenCalledWith(expect.objectContaining({ to: '/app/agents' }))
 
+    const activeRow = screen.getByTestId('local-storage-env-env-active')
+    expect(activeRow.querySelector('button[disabled]')).toBeInTheDocument()
+
     fireEvent.click(screen.getByRole('radio', { name: /settings\.data\.local_storage\.filter\.orphan/ }))
     expect(screen.queryByText('feat/live')).not.toBeInTheDocument()
     expect(screen.getByText('orphan-dir')).toBeInTheDocument()
@@ -365,6 +370,191 @@ describe('LocalStorageSettings', () => {
     expect(overview.querySelector('[title^="settings.dependencies.title:"]')).not.toBeNull()
     expect(overview.querySelector('[title^="settings.data.clear_cache.options.normal_cache.title:"]')).not.toBeNull()
     expect(overview.querySelector('[title^="settings.data.clear_cache.options.logs.title:"]')).not.toBeNull()
+  })
+
+  it('confirms only displayed safe IDs and defers environment refresh until the detail view opens', async () => {
+    render(<LocalStorageSettings />)
+    await waitFor(() => expect(requestMock).toHaveBeenCalledWith('app.local_storage.inspect_overview'))
+    await waitFor(() => {
+      const refreshBtn = screen.getByRole('button', { name: 'settings.data.local_storage.overview.refresh_aria' })
+      expect(refreshBtn).toBeEnabled()
+    })
+
+    const overviewBefore = requestMock.mock.calls.filter(([r]) => r === 'app.local_storage.inspect_overview').length
+    const envsBefore = requestMock.mock.calls.filter(([r]) => r === 'app.local_storage.list_environments').length
+
+    fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.overview.refresh_aria' }))
+    await waitFor(() => {
+      expect(requestMock.mock.calls.filter(([r]) => r === 'app.local_storage.inspect_overview').length).toBe(
+        overviewBefore + 1
+      )
+      expect(requestMock.mock.calls.filter(([r]) => r === 'app.local_storage.list_environments').length).toBe(
+        envsBefore
+      )
+    })
+
+    fireEvent.click(screen.getByText('settings.data.local_storage.overview.worktrees'))
+    await waitFor(() => expect(screen.getByText('feat/safe')).toBeInTheDocument())
+    const search = screen.getByPlaceholderText('settings.data.local_storage.search_placeholder')
+    fireEvent.change(search, { target: { value: 'feat/live' } })
+    expect(screen.getByRole('button', { name: /settings\.data\.local_storage\.action\.clean_safe/ })).toBeDisabled()
+    fireEvent.change(search, { target: { value: 'feat/safe' } })
+    const confirm = vi.spyOn(popup, 'confirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const button = screen.getByRole('button', { name: /settings\.data\.local_storage\.action\.clean_safe/ })
+    fireEvent.click(button)
+    await waitFor(() =>
+      expect(confirm).toHaveBeenCalledWith(
+        expect.objectContaining({ content: 'settings.data.local_storage.modal.ignored_warning' })
+      )
+    )
+    expect(requestMock).not.toHaveBeenCalledWith('app.local_storage.clean_safe_environments', expect.anything())
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+    await waitFor(() =>
+      expect(requestMock).toHaveBeenCalledWith('app.local_storage.clean_safe_environments', {
+        environmentIds: ['env-safe']
+      })
+    )
+    confirm.mockRestore()
+  })
+
+  it('discards stale inspect_release responses when switching targets and handles WORKSPACE_ENVIRONMENT_IN_USE / PROVISIONER_NOT_FOUND', async () => {
+    let resolveSafeInspect!: (value: unknown) => void
+    let resolveRiskyInspect!: (value: unknown) => void
+    const previousImpl = requestMock.getMockImplementation()!
+    requestMock.mockImplementation((route: string, input?: { environmentId?: string }) => {
+      if (route === 'agent.workspace.environment.inspect_release') {
+        if (input?.environmentId === 'env-safe') {
+          return new Promise((resolve) => {
+            resolveSafeInspect = resolve
+          })
+        }
+        return new Promise((resolve) => {
+          resolveRiskyInspect = resolve
+        })
+      }
+      return previousImpl(route, input)
+    })
+
+    render(<LocalStorageSettings view="worktrees" />)
+    await waitFor(() => expect(screen.getByText('feat/safe')).toBeInTheDocument())
+
+    const safeRow = screen.getByTestId('local-storage-env-env-safe')
+    fireEvent.click(within(safeRow).getByRole('button', { name: 'settings.data.local_storage.action.release' }))
+    await waitFor(() => expect(screen.getByText('settings.data.local_storage.modal.inspecting')).toBeInTheDocument())
+
+    // Switch target to env-risky before env-safe's slower inspect_release resolves.
+    fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }))
+    const riskyRow = screen.getByTestId('local-storage-env-env-risky')
+    fireEvent.click(within(riskyRow).getByRole('button', { name: 'settings.data.local_storage.action.release' }))
+
+    resolveRiskyInspect({
+      available: true,
+      inUse: false,
+      pluginId: 'cherry.vcs',
+      risks: [{ messageKey: 'worktree.risk.uncommitted', params: { count: 3 } }],
+      options: [{ id: 'deleteBranch', labelKey: 'worktree.release.delete_branch', defaultChecked: false }]
+    })
+    await waitFor(() => expect(screen.getByText('settings.data.local_storage.modal.risks_heading')).toBeInTheDocument())
+
+    // Late response from env-safe must not overwrite env-risky's inspection risks.
+    resolveSafeInspect({
+      available: true,
+      inUse: false,
+      pluginId: 'cherry.vcs',
+      risks: [],
+      options: [{ id: 'deleteBranch', labelKey: 'worktree.release.delete_branch', defaultChecked: true }]
+    })
+    await Promise.resolve()
+    expect(screen.getByText('settings.data.local_storage.modal.risks_heading')).toBeInTheDocument()
+
+    // First confirm attempt hits WORKSPACE_ENVIRONMENT_IN_USE -> warns and refreshes inspection.
+    const warningSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    try {
+      requestMock.mockImplementation((route: string, input?: unknown) => {
+        if (route === 'agent.workspace.environment.release') {
+          return Promise.reject(Object.assign(new Error('in use'), { code: WorkspaceEnvironmentErrorCode.IN_USE }))
+        }
+        if (route === 'agent.workspace.environment.inspect_release') {
+          return Promise.resolve({
+            available: true,
+            inUse: false,
+            pluginId: 'cherry.vcs',
+            risks: [{ messageKey: 'worktree.risk.uncommitted', params: { count: 3 } }],
+            options: [{ id: 'deleteBranch', labelKey: 'worktree.release.delete_branch', defaultChecked: false }]
+          })
+        }
+        return previousImpl(route, input)
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_force_delete' }))
+      await waitFor(() => expect(warningSpy).toHaveBeenCalledWith('settings.data.local_storage.toast.target_in_use'))
+
+      // Next confirm attempt hits PROVISIONER_NOT_FOUND -> degrades to plugin_unavailable keepFiles mode.
+      requestMock.mockImplementation((route: string, input?: unknown) => {
+        if (route === 'agent.workspace.environment.release') {
+          return Promise.reject(
+            Object.assign(new Error('missing plugin'), { code: WorkspaceEnvironmentErrorCode.PROVISIONER_NOT_FOUND })
+          )
+        }
+        if (route === 'agent.workspace.environment.inspect_release') {
+          return Promise.resolve({
+            available: false,
+            inUse: false,
+            pluginId: 'cherry.vcs',
+            risks: [],
+            options: []
+          })
+        }
+        return previousImpl(route, input)
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_force_delete' }))
+      await waitFor(() =>
+        expect(screen.getByText('settings.data.local_storage.modal.plugin_unavailable')).toBeInTheDocument()
+      )
+      expect(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_keep' })).toBeEnabled()
+    } finally {
+      warningSpy.mockRestore()
+    }
+  })
+
+  it('auto-closes modal and refreshes list when orphan removal returns TARGET_NOT_FOUND', async () => {
+    const warningSpy = vi.spyOn(toast, 'warning').mockImplementation(() => '')
+    const previousImpl = requestMock.getMockImplementation()!
+    requestMock.mockImplementation((route: string, input?: unknown) => {
+      if (route === 'app.local_storage.remove_orphan_directory') {
+        return Promise.reject(
+          Object.assign(new Error('deleted externally'), { code: localStorageErrorCodes.TARGET_NOT_FOUND })
+        )
+      }
+      return previousImpl(route, input)
+    })
+
+    try {
+      render(<LocalStorageSettings view="worktrees" />)
+      const orphanRow = await waitFor(() => screen.getByTestId('local-storage-orphan-orphan-dir'))
+      fireEvent.click(within(orphanRow).getByRole('button', { name: 'common.delete' }))
+
+      await waitFor(() =>
+        expect(screen.getByText('settings.data.local_storage.modal.orphan_title')).toBeInTheDocument()
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_orphan' }))
+
+      await waitFor(() =>
+        expect(requestMock).toHaveBeenCalledWith('app.local_storage.remove_orphan_directory', {
+          path: '/Users/dev/.cherrystudio/worktrees/orphan-dir',
+          pluginId: 'cherry.vcs',
+          providerId: 'git-storage'
+        })
+      )
+      await waitFor(() => expect(warningSpy).toHaveBeenCalledWith('settings.data.local_storage.toast.target_not_found'))
+      await waitFor(() =>
+        expect(screen.queryByText('settings.data.local_storage.modal.orphan_title')).not.toBeInTheDocument()
+      )
+    } finally {
+      warningSpy.mockRestore()
+    }
   })
 
   it('renders plugin settings contributed through localStorageSettingsSlot and refreshes on real useIpcOn plugin.storage_cleared', async () => {
@@ -539,6 +729,65 @@ describe('LocalStorageSettings', () => {
       const row = screen.getByTestId('local-storage-cache-normal_cache')
       expect(within(row).getByRole('button', { name: 'common.clear' })).toBeEnabled()
     })
+  })
+
+  it('refreshes storage snapshot on app.local_storage.changed for detached releases', async () => {
+    const listeners = new Map<string, () => void>()
+    onMock.mockImplementation((event: string, cb: () => void) => {
+      listeners.set(event, cb)
+      return () => {
+        listeners.delete(event)
+      }
+    })
+
+    render(<LocalStorageSettings />)
+    await waitFor(() => expect(requestMock).toHaveBeenCalledWith('app.local_storage.inspect_overview'))
+    const callsBefore = requestMock.mock.calls.filter(
+      ([route]) => route === 'app.local_storage.inspect_overview'
+    ).length
+
+    listeners.get('app.local_storage.changed')?.()
+    await waitFor(() => {
+      const callsAfter = requestMock.mock.calls.filter(
+        ([route]) => route === 'app.local_storage.inspect_overview'
+      ).length
+      expect(callsAfter).toBe(callsBefore + 1)
+    })
+  })
+
+  it('keeps missing-environment record cleanup strictly record-only even if inspect_release reports available', async () => {
+    const missingEnv = {
+      ...mockSnapshot.environments[1],
+      id: 'env-missing',
+      name: 'missing',
+      label: 'feat/missing',
+      pathStatus: 'missing' as const,
+      status: 'missing' as const
+    }
+    const previousImpl = requestMock.getMockImplementation()!
+    requestMock.mockImplementation((route: string, input?: unknown) => {
+      if (route === 'app.local_storage.list_environments') {
+        return Promise.resolve({ ...mockSnapshot, environments: [missingEnv], orphanDirectories: [] })
+      }
+      return previousImpl(route, input)
+    })
+
+    render(<LocalStorageSettings view="worktrees" />)
+    const missingRow = await waitFor(() => screen.getByTestId('local-storage-env-env-missing'))
+    fireEvent.click(within(missingRow).getByRole('button', { name: 'settings.data.local_storage.action.clean_record' }))
+
+    await waitFor(() => expect(screen.getByText('settings.data.local_storage.modal.missing_title')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_missing' }))
+
+    await waitFor(() =>
+      expect(requestMock).toHaveBeenCalledWith('agent.workspace.environment.release', {
+        environmentId: 'env-missing',
+        keepFiles: true,
+        force: false,
+        options: {}
+      })
+    )
+    expect(requestMock).not.toHaveBeenCalledWith('agent.workspace.environment.inspect_release', expect.anything())
   })
 
   it('keeps legacy_v1 in loading state with fallback total until browser scan finishes, merges bytes, and preserves partial status on browser scan failure', async () => {

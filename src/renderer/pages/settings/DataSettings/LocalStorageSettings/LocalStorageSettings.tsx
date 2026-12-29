@@ -29,6 +29,7 @@ import { dataSettingsFirstGroupClassName } from '../dataSettingsStyles'
 import { ClonedRepositories } from './ClonedRepositories'
 import { ManagedWorktrees } from './ManagedWorktrees'
 import { formatBytes, handleOpenPath } from './storageDisplay'
+import { type LocalStorageReleaseTarget, WorkspaceEnvironmentReleaseModal } from './WorkspaceEnvironmentReleaseModal'
 
 const logger = loggerService.withContext('LocalStorageSettings')
 type OverviewBarKey = Exclude<LocalStorageCategoryKey, 'cache_logs'> | CacheCleanupGroup
@@ -85,6 +86,9 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
   const [loadingOverview, setLoadingOverview] = useState(true)
   const [reposExpanded, setReposExpanded] = useState(false)
   const [hoveredSegment, setHoveredSegment] = useState<OverviewBarKey | null>(null)
+  const [releaseTarget, setReleaseTarget] = useState<LocalStorageReleaseTarget | null>(null)
+  const [modalOpen, setModalOpen] = useState(false)
+  const cleaningSafeRef = useRef(false)
   const [overviewRefreshTick, setOverviewRefreshTick] = useState(0)
   const mountedRef = useRef(true)
   const overviewReqIdRef = useRef(0)
@@ -142,6 +146,7 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
   }, [refreshOverview])
 
   const scheduleRefreshAll = useCallback(() => {
+    if (cleaningSafeRef.current) return
     if (eventRefreshTimerRef.current !== null) clearTimeout(eventRefreshTimerRef.current)
     eventRefreshTimerRef.current = setTimeout(() => {
       eventRefreshTimerRef.current = null
@@ -151,10 +156,17 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
 
   useEffect(() => {
     const offEnv = ipcApi.on('agent.workspace.environment.changed', scheduleRefreshAll)
+    const offStorage = ipcApi.on('app.local_storage.changed', scheduleRefreshAll)
     return () => {
       offEnv()
+      offStorage()
     }
   }, [scheduleRefreshAll])
+  const openReleaseModal = (target: LocalStorageReleaseTarget) => {
+    setReleaseTarget(target)
+    setModalOpen(true)
+  }
+
   const unavailableText = t('settings.data.clear_cache.unavailable')
   const categoryMap = useMemo(() => {
     const map = new Map<LocalStorageCategoryKey, LocalStorageOverview['categories'][number]>()
@@ -243,6 +255,8 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
           onBack={() => setActiveView(undefined)}
           refreshAll={refreshAll}
           refreshTick={overviewRefreshTick}
+          openReleaseModal={openReleaseModal}
+          cleaningSafeRef={cleaningSafeRef}
         />
       ) : (
         <>
@@ -378,6 +392,7 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
               rowClass={overviewRowClassName('repos')}
               actionsClass={overviewActionsClassName}
               onHover={setHoveredSegment}
+              openReleaseModal={openReleaseModal}
             />
             <SettingDivider className={settingsFlatDividerClassName} />
 
@@ -531,6 +546,13 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
           </SettingGroup>
         </>
       )}
+
+      <WorkspaceEnvironmentReleaseModal
+        target={releaseTarget}
+        open={modalOpen}
+        onOpenChange={setModalOpen}
+        onCompleted={refreshAll}
+      />
     </>
   )
 }

@@ -53,6 +53,19 @@ class StorageRemovalService {
     application.get('IpcApiService').broadcast('app.local_storage.changed', { reason: 'orphan_removed' })
   }
 
+  async removeClonedRepo(targetPath: string, pluginId: string, providerId: string, confirmLocalWork = false) {
+    await this.withReservation(targetPath, pluginId, providerId, (entry, protectedPaths) => {
+      if (entry.kind !== 'repository')
+        throw new IpcError(localStorageErrorCodes.UNSAFE_TARGET, 'Not a managed repository')
+      return application
+        .get('PluginRegistryService')
+        .runPluginOperation(entry.pluginId, (ctx) =>
+          entry.provider.removeRepo({ path: targetPath, protectedPaths, confirmLocalWork }, ctx)
+        )
+    })
+    application.get('IpcApiService').broadcast('app.local_storage.changed', { reason: 'repo_removed' })
+  }
+
   private async withReservation(
     targetPath: string,
     pluginId: string,

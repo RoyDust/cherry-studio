@@ -15,7 +15,8 @@ const {
   localStorageInspectOverviewMock,
   localStorageListEnvironmentsMock,
   localStorageCleanSafeMock,
-  localStorageRemoveOrphanMock
+  localStorageRemoveOrphanMock,
+  localStorageRemoveRepoMock
 } = vi.hoisted(() => ({
   appGetMock: vi.fn(),
   appGetPathMock: vi.fn(),
@@ -28,7 +29,8 @@ const {
   localStorageInspectOverviewMock: vi.fn(),
   localStorageListEnvironmentsMock: vi.fn(),
   localStorageCleanSafeMock: vi.fn(),
-  localStorageRemoveOrphanMock: vi.fn()
+  localStorageRemoveOrphanMock: vi.fn(),
+  localStorageRemoveRepoMock: vi.fn()
 }))
 
 vi.mock('@application', () => ({
@@ -55,7 +57,8 @@ vi.mock('@main/services/localStorage', () => ({
   },
   workspaceEnvironmentCleanupService: { cleanSafeEnvironments: localStorageCleanSafeMock },
   storageRemovalService: {
-    removeOrphanDirectory: localStorageRemoveOrphanMock
+    removeOrphanDirectory: localStorageRemoveOrphanMock,
+    removeClonedRepo: localStorageRemoveRepoMock
   }
 }))
 vi.mock('electron', () => ({
@@ -213,5 +216,11 @@ describe('appHandlers', () => {
       ctx
     )
     expect(localStorageRemoveOrphanMock).toHaveBeenCalledWith('/wt/orphan', 'builtin.vcs', 'env')
+
+    await appHandlers['app.local_storage.remove_cloned_repo'](
+      { path: '/repos/r', pluginId: 'builtin.vcs', providerId: 'repo', confirmLocalWork: true },
+      ctx
+    )
+    expect(localStorageRemoveRepoMock).toHaveBeenCalledWith('/repos/r', 'builtin.vcs', 'repo', true)
   })
 })

@@ -394,6 +394,156 @@ describe('LocalStorageService', () => {
     expect(providerRemoveOrphanMock).not.toHaveBeenCalled()
   })
 
+  it('aggregates multiple storage providers, routes removals to the owning provider, and marks EACCES environments inaccessible', async () => {
+    const worktreesB = path.join(rootDir, 'provider-b', 'worktrees')
+    const reposB = path.join(rootDir, 'provider-b', 'repos')
+    const orphanB = path.join(worktreesB, 'orphan-b')
+    const repoB = path.join(reposB, 'repo-b')
+    const inaccessibleEnvPath = path.join(worktreesRoot, 'eacces-env')
+    await Promise.all([
+      fs.mkdir(orphanB, { recursive: true }),
+      fs.mkdir(repoB, { recursive: true }),
+      fs.mkdir(inaccessibleEnvPath, { recursive: true })
+    ])
+    await writeSizedFile(path.join(orphanB, 'data.bin'), 40)
+    await writeSizedFile(path.join(repoB, 'code.bin'), 60)
+
+    const removeOrphanBMock = vi.fn().mockResolvedValue(undefined)
+    const removeRepoBMock = vi.fn().mockResolvedValue(undefined)
+    getProviderEntriesMock.mockImplementation(({ id }: { id: string }) =>
+      id === 'agent.workspace.storage'
+        ? [
+            {
+              pluginId: 'plugin.a',
+              provider: {
+                id: 'storage-a',
+                getRoots: providerGetRootsMock,
+                scanOrphanDirectories: providerScanOrphansMock,
+                removeOrphanDirectory: providerRemoveOrphanMock
+              }
+            },
+            {
+              pluginId: 'plugin.b',
+              provider: {
+                id: 'storage-b',
+                getRoots: async () => ({ activeEnvironmentsRoot: worktreesB, defaultEnvironmentsRoot: worktreesB }),
+                scanOrphanDirectories: async () => [orphanB],
+                removeOrphanDirectory: removeOrphanBMock
+              }
+            }
+          ]
+        : [
+            {
+              pluginId: 'plugin.b',
+              provider: {
+                id: 'repo-b',
+                getRoot: async () => reposB,
+                listRepos: async () => [
+                  {
+                    name: 'repo-b',
+                    displayPath: 'repo-b',
+                    path: repoB,
+                    hasActiveCloneLock: false,
+                    inUse: false,
+                    hasLocalWork: false
+                  }
+                ],
+                removeRepo: removeRepoBMock
+              }
+            },
+            {
+              pluginId: 'plugin.a',
+              provider: {
+                id: 'repo-a',
+                getRoot: async () => reposRoot,
+                listRepos: providerListReposMock,
+                removeRepo: providerRemoveRepoMock
+              }
+            }
+          ]
+    )
+    listStorageClaimsMock.mockReturnValue([{ id: 'ws-1', path: path.join(outsideDir, 'project') }])
+    listAllActiveWithDetailsMock.mockReturnValue([
+      {
+        id: 'env-eacces',
+        name: 'eacces',
+        path: inaccessibleEnvPath,
+        pluginId: 'plugin.a',
+        provisionerId: 'wt',
+        workspaceId: 'ws-1',
+        workspaceName: 'project',
+        workspacePath: path.join(outsideDir, 'project'),
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        boundSessions: []
+      }
+    ])
+
+    const originalLstat = fs.lstat.bind(fs)
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (targetPath, ...rest) => {
+      if (path.resolve(String(targetPath)) === path.resolve(inaccessibleEnvPath)) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      }
+      return originalLstat(targetPath, ...rest)
+    })
+
+    try {
+      const overview = await service.inspectOverview()
+      const byKey = Object.fromEntries(overview.categories.map((c) => [c.key, c.bytes]))
+      expect(byKey.worktrees).toBe(40)
+      expect(byKey.repos).toBe(60)
+      expect(await service.listRepos()).toEqual([expect.objectContaining({ pluginId: 'plugin.b', path: repoB })])
+
+      const snapshot = await service.listEnvironments()
+      expect(snapshot.environmentRoots).toEqual([worktreesRoot, worktreesB].sort())
+      expect(snapshot.environments[0]).toMatchObject({
+        id: 'env-eacces',
+        status: 'inaccessible',
+        claimedByWorkspace: false
+      })
+      expect(snapshot.orphanDirectories).toEqual([
+        expect.objectContaining({ pluginId: 'plugin.b', path: orphanB, sizeBytes: 40 })
+      ])
+
+      await storageRemovalService.removeOrphanDirectory(orphanB, 'plugin.b', 'storage-b')
+      expect(removeOrphanBMock).toHaveBeenCalledOnce()
+      expect(providerRemoveOrphanMock).not.toHaveBeenCalled()
+
+      await storageRemovalService.removeClonedRepo(repoB, 'plugin.b', 'repo-b')
+      expect(removeRepoBMock).toHaveBeenCalledOnce()
+      expect(providerRemoveRepoMock).not.toHaveBeenCalled()
+    } finally {
+      lstatSpy.mockRestore()
+    }
+  })
+
+  it('denies cross-provider repository removal and releases its reservation on a dependency conflict', async () => {
+    const target = path.join(reposRoot, 'repo')
+    await fs.mkdir(target, { recursive: true })
+    const remove = () => storageRemovalService.removeClonedRepo(target, 'test.storage', 'test-repos', true)
+    await expect(storageRemovalService.removeClonedRepo(target, 'test.storage', 'test-storage')).rejects.toMatchObject({
+      code: localStorageErrorCodes.UNSAFE_TARGET
+    })
+    await expect(
+      storageRemovalService.removeOrphanDirectory(target, 'test.storage', 'test-repos')
+    ).rejects.toMatchObject({ code: localStorageErrorCodes.UNSAFE_TARGET })
+    listAllActiveWithDetailsMock.mockReturnValueOnce([{ path: outsideDir, workspacePath: target }])
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_IN_USE })
+    expect(providerRemoveRepoMock).not.toHaveBeenCalled()
+    const unlock = vi.fn()
+    reserveEnvironmentPathMock.mockReturnValueOnce(unlock)
+    providerRemoveRepoMock.mockRejectedValueOnce(new PluginError(PluginErrorCode.CONFLICT, 'linked worktrees'))
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_IN_USE })
+    expect(unlock).toHaveBeenCalledOnce()
+    expect(providerRemoveRepoMock).toHaveBeenCalledWith(
+      expect.objectContaining({ path: target, confirmLocalWork: true }),
+      expect.anything()
+    )
+    await expect(
+      storageRemovalService.removeClonedRepo(path.join(target, 'gone'), 'test.storage', 'test-repos')
+    ).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_NOT_FOUND })
+  })
+
   it('omits reserved paths from orphan discovery and obtains environment labels via provisioner describeState', async () => {
     const envPath = path.join(worktreesRoot, 'env-wt')
     const orphanFree = path.join(worktreesRoot, 'orphan-free')

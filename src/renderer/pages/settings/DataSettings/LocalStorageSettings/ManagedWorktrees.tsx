@@ -8,8 +8,10 @@ import {
   FolderOpen,
   GitBranch,
   MessageSquare,
-  RefreshCw
+  RefreshCw,
+  Trash2
 } from 'lucide-react'
+import type React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -37,6 +39,7 @@ import {
   usePluginNamespaceTranslation,
   useUiPluginRegistrySnapshot
 } from '@renderer/services/plugins/uiPluginRegistry'
+import { popup } from '@renderer/services/popup'
 import { toast } from '@renderer/services/toast'
 import { formatFileSize } from '@renderer/utils/file'
 import { cn } from '@renderer/utils/style'
@@ -49,6 +52,7 @@ import type {
 
 import { dataSettingsFirstGroupClassName } from '../dataSettingsStyles'
 import { formatBytes, shortenHome, handleOpenPath } from './storageDisplay'
+import { type LocalStorageReleaseTarget } from './WorkspaceEnvironmentReleaseModal'
 const logger = loggerService.withContext('LocalStorageSettings')
 type EnvironmentFilter = 'all' | 'pending' | 'in_use' | 'orphan'
 function PluginRiskBadge({
@@ -125,12 +129,16 @@ export function ManagedWorktrees({
   overview,
   onBack,
   refreshAll,
-  refreshTick
+  refreshTick,
+  openReleaseModal,
+  cleaningSafeRef
 }: {
   overview: LocalStorageOverview | null
   onBack: () => void
   refreshAll: () => void
   refreshTick: number
+  openReleaseModal: (target: LocalStorageReleaseTarget) => void
+  cleaningSafeRef: React.RefObject<boolean>
 }) {
   const { t } = useTranslation()
   const { theme } = useTheme()
@@ -147,6 +155,7 @@ export function ManagedWorktrees({
   const [search, setSearch] = useState('')
   const mountedRef = useRef(true)
   const envsReqIdRef = useRef(0)
+  const [cleaningSafe, setCleaningSafe] = useState(false)
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -199,18 +208,16 @@ export function ManagedWorktrees({
   const counts = useMemo(() => {
     let pending = 0
     let inUse = 0
-    let safe = 0
+
     for (const env of environments) {
       if (env.status === 'in_use') inUse += 1
       else pending += 1
-      if (env.status === 'safe') safe += 1
     }
     return {
       all: environments.length + orphanDirectories.length,
       pending,
       inUse,
-      orphan: orphanDirectories.length,
-      safe
+      orphan: orphanDirectories.length
     }
   }, [environments, orphanDirectories])
 
@@ -267,6 +274,49 @@ export function ManagedWorktrees({
     { id: 'in_use', label: t('settings.data.local_storage.filter.in_use'), count: counts.inUse },
     { id: 'orphan', label: t('settings.data.local_storage.filter.orphan'), count: counts.orphan }
   ]
+
+  const safeIds = filteredEnvs.filter((env) => env.status === 'safe').map((env) => env.id)
+  const handleCleanSafe = async () => {
+    if (cleaningSafeRef.current || loadingEnvs || safeIds.length === 0) return
+    cleaningSafeRef.current = true
+    setCleaningSafe(true)
+    try {
+      const confirmed = await popup.confirm({
+        title: t('settings.data.local_storage.action.clean_safe', { count: safeIds.length }),
+        content: t('settings.data.local_storage.modal.ignored_warning'),
+        okText: t('settings.data.local_storage.modal.confirm_delete'),
+        cancelText: t('common.cancel'),
+        okButtonProps: { danger: true }
+      })
+      if (!confirmed || !mountedRef.current) return
+      const result = await ipcApi.request('app.local_storage.clean_safe_environments', { environmentIds: safeIds })
+      if (result.failedCount > 0) {
+        toast.warning(
+          t('settings.data.local_storage.toast.clean_safe_partial', {
+            released: result.releasedCount,
+            failed: result.failedCount,
+            size: formatFileSize(result.freedBytes)
+          })
+        )
+      } else {
+        toast.success(
+          t('settings.data.local_storage.toast.clean_safe_success', {
+            count: result.releasedCount,
+            size: formatFileSize(result.freedBytes)
+          })
+        )
+      }
+    } catch (error) {
+      logger.error('Failed to clean safe workspace environments', error as Error)
+      toast.error(t('settings.data.local_storage.toast.action_failed'))
+    } finally {
+      cleaningSafeRef.current = false
+      setCleaningSafe(false)
+      if (mountedRef.current) {
+        refreshAll()
+      }
+    }
+  }
 
   const renderManagedRow = (env: LocalStorageManagedEnvironment) => {
     const displayPath = shortenHome(env.path, homePath)
@@ -360,6 +410,36 @@ export function ManagedWorktrees({
               </Button>
             </Tooltip>
           )}
+          {env.status === 'in_use' ? (
+            <Tooltip content={t('settings.data.local_storage.worktrees.in_use_tooltip')} asChild>
+              <span className="inline-flex">
+                <Button type="button" variant="outline" size="sm" className="h-8" disabled>
+                  {t('settings.data.local_storage.action.release')}
+                </Button>
+              </span>
+            </Tooltip>
+          ) : env.status === 'missing' ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8"
+              onClick={() => openReleaseModal({ kind: 'missing', environment: env })}>
+              {t('settings.data.local_storage.action.clean_record')}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className={cn(
+                'h-8',
+                env.status === 'risky' && 'hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive'
+              )}
+              onClick={() => openReleaseModal({ kind: 'managed', environment: env })}>
+              {t('settings.data.local_storage.action.release')}
+            </Button>
+          )}
         </div>
       </div>
     )
@@ -404,6 +484,14 @@ export function ManagedWorktrees({
               <FolderOpen className="size-4" />
             </Button>
           </Tooltip>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+            onClick={() => openReleaseModal({ kind: 'orphan', directory: dir })}>
+            {t('common.delete')}
+          </Button>
         </div>
       </div>
     )
@@ -501,6 +589,17 @@ export function ManagedWorktrees({
               containerClassName="h-8 w-44 @xl/settings:w-48"
               className="text-xs"
             />
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 shrink-0 whitespace-nowrap"
+              disabled={loadingEnvs || cleaningSafe || safeIds.length === 0}
+              loading={cleaningSafe}
+              onClick={() => void handleCleanSafe()}>
+              <Trash2 className="size-3.5" />
+              {t('settings.data.local_storage.action.clean_safe', { count: safeIds.length })}
+            </Button>
           </div>
         </div>
         <SettingDivider className={settingsFlatDividerClassName} />
