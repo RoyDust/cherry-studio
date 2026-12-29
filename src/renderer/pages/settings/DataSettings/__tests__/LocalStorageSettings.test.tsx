@@ -179,8 +179,8 @@ const mockOverview = {
   completeness: 'complete' as const,
   paths: {
     appDataPath: '/Users/dev/appData',
-    worktreesRoot: '/Users/dev/.cherrystudio/worktrees',
-    reposRoot: '/Users/dev/.cherrystudio/repos',
+    environmentRoots: ['/Users/dev/.cherrystudio/worktrees'],
+    repositoryRoots: ['/Users/dev/.cherrystudio/repos'],
     homePath: '/Users/dev'
   },
   clonedRepos: [
@@ -193,6 +193,7 @@ const mockOverview = {
       sizeBytes: 4096,
       sizeCompleteness: 'complete' as const,
       inUse: false,
+      hasLocalWork: true,
       hasActiveCloneLock: false
     }
   ],
@@ -308,7 +309,7 @@ describe('LocalStorageSettings', () => {
       if (route === 'app.local_storage.inspect_overview') return Promise.resolve(mockOverview)
       if (route === 'app.local_storage.list_environments') return Promise.resolve(mockSnapshot)
       if (route === 'app.local_storage.clean_safe_environments') {
-        return Promise.resolve({ releasedCount: 1, failedCount: 0, freedBytes: 512 })
+        return Promise.resolve({ releasedCount: 1, skippedCount: 0, failedCount: 0, freedBytes: 512 })
       }
       if (route === 'agent.workspace.environment.inspect_release') {
         return Promise.resolve({
@@ -325,10 +326,7 @@ describe('LocalStorageSettings', () => {
 
   it('renders single-source overview without app.cache_cleanup.inspect, navigates to worktrees, filters with real ToggleGroup, and focuses active bound sessions via IPC', async () => {
     render(<LocalStorageSettings />)
-    const overviewSection = document.getElementById('setting-data-local-storage-overview')!
-    await waitFor(() =>
-      expect(within(overviewSection).getByText('settings.data.local_storage.overview.worktrees')).toBeInTheDocument()
-    )
+    await waitFor(() => expect(screen.getByText('settings.data.local_storage.overview.worktrees')).toBeInTheDocument())
     await waitFor(() => {
       const normalRow = screen.getByTestId('local-storage-cache-normal_cache')
       expect(within(normalRow).queryByText('settings.data.clear_cache.calculating')).not.toBeInTheDocument()
@@ -337,12 +335,15 @@ describe('LocalStorageSettings', () => {
     expect(requestMock).not.toHaveBeenCalledWith('app.local_storage.list_repos')
     const repoSection = document.getElementById('setting-data-local-storage-repos')!
     fireEvent.click(within(repoSection).getByText('settings.data.local_storage.action.manage'))
-    await waitFor(() => expect(repoSection.textContent).toContain('unused-repo'))
+    await screen.findByText('github.com/org/unused-repo')
+    expect(screen.getByText('settings.data.local_storage.repos.local_work')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'settings.data.local_storage.action.review' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }))
     expect(requestMock).not.toHaveBeenCalledWith('app.local_storage.list_environments')
     // Single-source overview.cacheGroups eliminates the 5x duplicate app.cache_cleanup.inspect requests.
     expect(requestMock).not.toHaveBeenCalledWith('app.cache_cleanup.inspect', expect.anything())
 
-    fireEvent.click(within(overviewSection).getByText('settings.data.local_storage.overview.worktrees'))
+    fireEvent.click(screen.getByText('settings.data.local_storage.overview.worktrees'))
     await waitFor(() => expect(screen.getByText('feat/live')).toBeInTheDocument())
 
     // Clicking an active bound session chip delegates to navigation.focus_or_open_conversation instead of hijacking Settings router.
@@ -354,7 +355,7 @@ describe('LocalStorageSettings', () => {
     expect(navigateMock).not.toHaveBeenCalledWith(expect.objectContaining({ to: '/app/agents' }))
 
     const activeRow = screen.getByTestId('local-storage-env-env-active')
-    expect(activeRow.querySelector('button[disabled]')).toBeInTheDocument()
+    expect(within(activeRow).queryByRole('button', { name: 'settings.data.local_storage.action.release' })).toBeNull()
 
     fireEvent.click(screen.getByRole('radio', { name: /settings\.data\.local_storage\.filter\.orphan/ }))
     expect(screen.queryByText('feat/live')).not.toBeInTheDocument()
@@ -364,12 +365,6 @@ describe('LocalStorageSettings', () => {
     await waitFor(() =>
       expect(screen.getByText('settings.data.clear_cache.options.normal_cache.title')).toBeInTheDocument()
     )
-    const overview = document.getElementById('setting-data-local-storage-overview')!
-    expect(overview.querySelector('#setting-data-local-storage-clear-cache')).not.toBeNull()
-    expect(overview.querySelector('[title^="settings.dependencies.localModels.title:"]')).not.toBeNull()
-    expect(overview.querySelector('[title^="settings.dependencies.title:"]')).not.toBeNull()
-    expect(overview.querySelector('[title^="settings.data.clear_cache.options.normal_cache.title:"]')).not.toBeNull()
-    expect(overview.querySelector('[title^="settings.data.clear_cache.options.logs.title:"]')).not.toBeNull()
   })
 
   it('confirms only displayed safe IDs and defers environment refresh until the detail view opens', async () => {
@@ -403,10 +398,13 @@ describe('LocalStorageSettings', () => {
     const button = screen.getByRole('button', { name: /settings\.data\.local_storage\.action\.clean_safe/ })
     fireEvent.click(button)
     await waitFor(() =>
-      expect(confirm).toHaveBeenCalledWith(
-        expect.objectContaining({ content: 'settings.data.local_storage.modal.ignored_warning' })
-      )
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ okButtonProps: { danger: true } }))
     )
+    const preview = render(<>{confirm.mock.calls[0][0].content}</>)
+    expect(within(preview.container).getByText(/feat\/safe/)).toBeInTheDocument()
+    expect(within(preview.container).queryByText(/feat\/risky/)).toBeNull()
+    expect(within(preview.container).getByText(/estimated.*512 B/)).toBeInTheDocument()
+    preview.unmount()
     expect(requestMock).not.toHaveBeenCalledWith('app.local_storage.clean_safe_environments', expect.anything())
     await waitFor(() => expect(button).toBeEnabled())
     fireEvent.click(button)
@@ -446,7 +444,7 @@ describe('LocalStorageSettings', () => {
     // Switch target to env-risky before env-safe's slower inspect_release resolves.
     fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }))
     const riskyRow = screen.getByTestId('local-storage-env-env-risky')
-    fireEvent.click(within(riskyRow).getByRole('button', { name: 'settings.data.local_storage.action.release' }))
+    fireEvent.click(within(riskyRow).getByRole('button', { name: 'settings.data.local_storage.action.review' }))
 
     resolveRiskyInspect({
       available: true,
@@ -487,6 +485,12 @@ describe('LocalStorageSettings', () => {
         return previousImpl(route, input)
       })
 
+      expect(
+        await screen.findByRole('button', { name: 'settings.data.local_storage.modal.confirm_keep' })
+      ).toBeEnabled()
+      const deleteOption = within(screen.getByRole('dialog')).getAllByRole('radio')[0]
+      expect(deleteOption).not.toBeChecked()
+      fireEvent.click(deleteOption)
       fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_force_delete' }))
       await waitFor(() => expect(warningSpy).toHaveBeenCalledWith('settings.data.local_storage.toast.target_in_use'))
 
@@ -509,6 +513,10 @@ describe('LocalStorageSettings', () => {
         return previousImpl(route, input)
       })
 
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_keep' })).toBeEnabled()
+      )
+      fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('radio')[0])
       fireEvent.click(screen.getByRole('button', { name: 'settings.data.local_storage.modal.confirm_force_delete' }))
       await waitFor(() =>
         expect(screen.getByText('settings.data.local_storage.modal.plugin_unavailable')).toBeInTheDocument()
@@ -534,7 +542,7 @@ describe('LocalStorageSettings', () => {
     try {
       render(<LocalStorageSettings view="worktrees" />)
       const orphanRow = await waitFor(() => screen.getByTestId('local-storage-orphan-orphan-dir'))
-      fireEvent.click(within(orphanRow).getByRole('button', { name: 'common.delete' }))
+      fireEvent.click(within(orphanRow).getByRole('button', { name: 'settings.data.local_storage.action.review' }))
 
       await waitFor(() =>
         expect(screen.getByText('settings.data.local_storage.modal.orphan_title')).toBeInTheDocument()
@@ -841,6 +849,38 @@ describe('LocalStorageSettings', () => {
       expect(legacyRow.textContent).toContain('settings.data.clear_cache.total_partial')
     })
   })
+  it('requires approval before an immediate sweep and allows disabling without a prompt', async () => {
+    const confirm = vi.spyOn(popup, 'confirm').mockResolvedValue(false)
+    try {
+      usePreferenceMock.mockReturnValue([30, setPreferenceMock])
+      render(<LocalStorageSettings view="worktrees" />)
+      const select = await screen.findByLabelText('settings.data.local_storage.auto_release.label')
+      fireEvent.change(select, { target: { value: '7' } })
+      await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+      await waitFor(() => expect(select).toHaveValue('30'))
+      expect(setPreferenceMock).not.toHaveBeenCalled()
+      fireEvent.change(select, { target: { value: '0' } })
+      await waitFor(() => expect(setPreferenceMock).toHaveBeenCalledWith(0))
+      expect(confirm).toHaveBeenCalledTimes(1)
+    } finally {
+      confirm.mockRestore()
+    }
+  })
+
+  it('separates batch candidates from risks and preserves search when returning', async () => {
+    render(<LocalStorageSettings view="worktrees" />)
+    await screen.findByText('feat/live')
+    fireEvent.click(screen.getByRole('radio', { name: /local_storage.status.safe/ }))
+    expect(screen.getByText('feat/safe')).toBeInTheDocument()
+    expect(screen.queryByText('feat/risky')).toBeNull()
+    fireEvent.change(screen.getByPlaceholderText('settings.data.local_storage.search_placeholder'), {
+      target: { value: 'sidebar' }
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }))
+    fireEvent.click(screen.getByText('settings.data.local_storage.overview.worktrees'))
+    expect(await screen.findByDisplayValue('sidebar')).toBeInTheDocument()
+  })
+
   it('renders auto-release retention select and updates preference value', async () => {
     render(<LocalStorageSettings view="worktrees" />)
     await waitFor(() =>
@@ -851,12 +891,21 @@ describe('LocalStorageSettings', () => {
     expect(select).toHaveValue('0')
     expect(screen.getByRole('option', { name: 'settings.data.local_storage.auto_release.off' })).toBeInTheDocument()
 
-    fireEvent.change(select, { target: { value: '14' } })
-    expect(setPreferenceMock).toHaveBeenCalledWith(14)
+    const confirm = vi.spyOn(popup, 'confirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    try {
+      fireEvent.change(select, { target: { value: '14' } })
+      await waitFor(() => expect(confirm).toHaveBeenCalledOnce())
+      expect(setPreferenceMock).not.toHaveBeenCalled()
+      fireEvent.change(select, { target: { value: '14' } })
+      await waitFor(() => expect(setPreferenceMock).toHaveBeenCalledWith(14))
+    } finally {
+      confirm.mockRestore()
+    }
   })
 
   it('reports rejected retention writes and keeps the last saved value', async () => {
     setPreferenceMock.mockRejectedValueOnce(new Error('write failed'))
+    const approval = vi.spyOn(popup, 'confirm').mockResolvedValue(true)
     const failure = vi.spyOn(toast, 'error').mockImplementation(() => '')
     try {
       render(<LocalStorageSettings view="worktrees" />)
@@ -865,6 +914,7 @@ describe('LocalStorageSettings', () => {
       await waitFor(() => expect(failure).toHaveBeenCalledWith('settings.data.local_storage.toast.action_failed'))
       expect(select).toHaveValue('0')
     } finally {
+      approval.mockRestore()
       failure.mockRestore()
     }
   })

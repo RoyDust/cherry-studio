@@ -1,32 +1,11 @@
 import { useNavigate } from '@tanstack/react-router'
-import {
-  AlertTriangle,
-  ArrowLeft,
-  Copy,
-  Folder,
-  FolderGit2,
-  FolderOpen,
-  GitBranch,
-  MessageSquare,
-  RefreshCw,
-  Trash2
-} from 'lucide-react'
+import { AlertTriangle, GitBranch, MessageSquare, Trash2 } from 'lucide-react'
 import type React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { localStorageSettingsSlot } from '@cherrystudio/plugin-sdk/ui'
-import {
-  Badge,
-  Button,
-  EmptyState,
-  HelpTooltip,
-  SearchInput,
-  Skeleton,
-  ToggleGroup,
-  ToggleGroupItem,
-  Tooltip
-} from '@cherrystudio/ui'
+import { Badge, Button, ScrollArea, Tooltip } from '@cherrystudio/ui'
 import { usePreference } from '@data/hooks/usePreference'
 import { loggerService } from '@logger'
 import { ErrorBoundary } from '@renderer/components/ErrorBoundary'
@@ -45,7 +24,6 @@ import { toast } from '@renderer/services/toast'
 import { formatFileSize } from '@renderer/utils/file'
 import { cn } from '@renderer/utils/style'
 import type {
-  LocalStorageEnvironmentsSnapshot,
   LocalStorageManagedEnvironment,
   LocalStorageOrphanDirectory,
   LocalStorageOverview
@@ -53,10 +31,24 @@ import type {
 
 import { DataSettingsSelect } from '../DataSettingsSelect'
 import { dataSettingsFirstGroupClassName } from '../dataSettingsStyles'
-import { formatBytes, shortenHome, handleOpenPath } from './storageDisplay'
+import { formatBytes, shortenHome } from './storageDisplay'
+import {
+  bySize,
+  InventoryActions,
+  InventoryHeader,
+  InventoryList,
+  type InventoryState,
+  StoragePath,
+  useInventory
+} from './StorageInventory'
 import { type LocalStorageReleaseTarget } from './WorkspaceEnvironmentReleaseModal'
 const logger = loggerService.withContext('LocalStorageSettings')
-type EnvironmentFilter = 'all' | 'pending' | 'in_use' | 'orphan'
+const loadEnvironments = () => ipcApi.request('app.local_storage.list_environments')
+function groupOf(env: LocalStorageManagedEnvironment | LocalStorageOrphanDirectory) {
+  if (!('status' in env)) return 'orphan'
+  return env.status === 'safe' || env.status === 'in_use' ? env.status : 'pending'
+}
+
 function PluginRiskBadge({
   pluginId,
   messageKey,
@@ -80,11 +72,7 @@ function StatusBadge({ status }: { readonly status: LocalStorageManagedEnvironme
   const { t } = useTranslation()
   switch (status) {
     case 'in_use':
-      return (
-        <Badge variant="secondary" className="px-1.5 py-0 text-xs font-normal text-foreground">
-          {t('settings.data.local_storage.status.in_use')}
-        </Badge>
-      )
+      return null
     case 'safe':
       return (
         <Badge
@@ -131,6 +119,8 @@ function StatusBadge({ status }: { readonly status: LocalStorageManagedEnvironme
 export const WORKTREE_AUTO_RELEASE_DAYS = [0, 7, 14, 30, 90] as const
 
 export function ManagedWorktrees({
+  state,
+  onChange,
   overview,
   onBack,
   refreshAll,
@@ -138,6 +128,8 @@ export function ManagedWorktrees({
   openReleaseModal,
   cleaningSafeRef
 }: {
+  state: InventoryState
+  onChange: (state: InventoryState) => void
   overview: LocalStorageOverview | null
   onBack: () => void
   refreshAll: () => void
@@ -159,23 +151,29 @@ export function ManagedWorktrees({
   )
   const [saving, setSaving] = useState(false)
   const saveRetention = async (days: number) => {
-    if (saving) return
+    if (saving || days === worktreeAutoReleaseDays) return
     setSaving(true)
     try {
+      if (days > 0 && (!worktreeAutoReleaseDays || days < worktreeAutoReleaseDays)) {
+        const approved = await popup.confirm({
+          title: t('settings.data.local_storage.auto_release.label'),
+          content: t('settings.data.local_storage.auto_release.confirm', { days }),
+          okText: t('common.confirm'),
+          cancelText: t('common.cancel'),
+          okButtonProps: { danger: true }
+        })
+        if (!approved || !mountedRef.current) return
+      }
       await setWorktreeAutoReleaseDays(days)
     } catch (error) {
       logger.warn('Could not save worktree retention', error as Error)
       toast.error(t('settings.data.local_storage.toast.action_failed'))
     } finally {
-      if (mountedRef.current) setSaving(false)
+      setSaving(false)
     }
   }
-  const [snapshot, setSnapshot] = useState<LocalStorageEnvironmentsSnapshot | null>(null)
-  const [loadingEnvs, setLoadingEnvs] = useState(true)
-  const [filter, setFilter] = useState<EnvironmentFilter>('all')
-  const [search, setSearch] = useState('')
+  const { snapshot, loading: loadingEnvs, refresh } = useInventory(loadEnvironments, refreshTick)
   const mountedRef = useRef(true)
-  const envsReqIdRef = useRef(0)
   const [cleaningSafe, setCleaningSafe] = useState(false)
   useEffect(() => {
     mountedRef.current = true
@@ -183,28 +181,6 @@ export function ManagedWorktrees({
       mountedRef.current = false
     }
   }, [])
-  const refreshEnvironments = useCallback(async () => {
-    const requestId = ++envsReqIdRef.current
-    setLoadingEnvs(true)
-    try {
-      const next = await ipcApi.request('app.local_storage.list_environments')
-      if (!mountedRef.current || requestId !== envsReqIdRef.current) return
-      setSnapshot(next)
-    } catch (error) {
-      if (!mountedRef.current || requestId !== envsReqIdRef.current) return
-      setSnapshot(null)
-      logger.warn('Failed to list managed workspace environments', error as Error)
-      toast.error(t('settings.data.local_storage.toast.load_failed'))
-    } finally {
-      if (mountedRef.current && requestId === envsReqIdRef.current) {
-        setLoadingEnvs(false)
-      }
-    }
-  }, [t])
-
-  useEffect(() => {
-    void refreshEnvironments()
-  }, [refreshEnvironments, refreshTick])
   const slotPluginIds = useMemo(
     () => new Set(settingsSlotEntries.map((entry) => entry.pluginId)),
     [settingsSlotEntries]
@@ -214,108 +190,90 @@ export function ManagedWorktrees({
     refreshAll()
   })
 
-  const handleCopyPath = async (targetPath: string) => {
-    try {
-      await navigator.clipboard?.writeText(targetPath)
-      toast.success(t('settings.data.local_storage.toast.path_copied'))
-    } catch {
-      toast.error(t('settings.data.local_storage.toast.action_failed'))
-    }
-  }
-
-  const environments = useMemo(() => snapshot?.environments ?? [], [snapshot])
-  const orphanDirectories = useMemo(() => snapshot?.orphanDirectories ?? [], [snapshot])
-
-  const counts = useMemo(() => {
-    let pending = 0
-    let inUse = 0
-
-    for (const env of environments) {
-      if (env.status === 'in_use') inUse += 1
-      else pending += 1
-    }
-    return {
-      all: environments.length + orphanDirectories.length,
-      pending,
-      inUse,
-      orphan: orphanDirectories.length
-    }
-  }, [environments, orphanDirectories])
-
-  const normalizedQuery = search.trim().toLowerCase()
-
-  const filteredEnvs = useMemo(() => {
-    return environments.filter((env) => {
-      if (filter === 'in_use' && env.status !== 'in_use') return false
-      if (filter === 'pending' && env.status === 'in_use') return false
-      if (filter === 'orphan') return false
-      if (!normalizedQuery) return true
-      const haystack = [
-        env.workspaceName ?? '',
-        env.workspacePath ?? '',
-        env.label ?? '',
-        env.name,
-        env.path,
-        ...env.boundSessions.map((session) => session.name)
-      ]
-        .join(' ')
-        .toLowerCase()
-      return haystack.includes(normalizedQuery)
-    })
-  }, [environments, filter, normalizedQuery])
-
-  const filteredOrphans = useMemo(() => {
-    if (filter === 'in_use' || filter === 'pending') return []
-    if (!normalizedQuery) return orphanDirectories
-    return orphanDirectories.filter((dir) => `${dir.name} ${dir.path}`.toLowerCase().includes(normalizedQuery))
-  }, [orphanDirectories, filter, normalizedQuery])
-
-  const groupedEnvs = useMemo(() => {
-    const groups = new Map<string, LocalStorageManagedEnvironment[]>()
-    for (const env of filteredEnvs) {
-      const label =
-        env.workspaceName ||
-        (env.workspacePath ? env.workspacePath.split(/[/\\]/).filter(Boolean).pop() : undefined) ||
-        t('settings.data.local_storage.worktrees.unknown_workspace')
-      const list = groups.get(label) ?? []
-      list.push(env)
-      groups.set(label, list)
-    }
-    return [...groups.entries()]
-  }, [filteredEnvs, t])
-
+  const query = state.query.trim().toLowerCase()
+  const items: (LocalStorageManagedEnvironment | LocalStorageOrphanDirectory)[] = [
+    ...(snapshot?.environments ?? []),
+    ...(snapshot?.orphanDirectories ?? [])
+  ]
+  const matches = items.filter((item) => {
+    if (!query) return true
+    const parts = [item.name, item.path]
+    if ('status' in item)
+      parts.push(
+        item.workspaceName ?? '',
+        item.workspacePath ?? '',
+        item.label ?? '',
+        ...item.boundSessions.map((s) => s.name)
+      )
+    return parts.join(' ').toLowerCase().includes(query)
+  })
+  const tabs = [
+    { id: 'all', label: t('common.all') },
+    { id: 'safe', label: t('settings.data.local_storage.status.safe') },
+    { id: 'pending', label: t('settings.data.local_storage.filter.pending') },
+    { id: 'in_use', label: t('settings.data.local_storage.filter.in_use') },
+    { id: 'orphan', label: t('settings.data.local_storage.filter.orphan') }
+  ].map((tab) => ({
+    ...tab,
+    count: tab.id === 'all' ? matches.length : matches.filter((item) => groupOf(item) === tab.id).length
+  }))
+  const visible = matches
+    .filter((item) => state.filter === 'all' || groupOf(item) === state.filter)
+    .sort(bySize(state.descending))
+  const safe = visible.filter(
+    (item): item is LocalStorageManagedEnvironment => 'status' in item && item.status === 'safe'
+  )
   const unavailableText = t('settings.data.clear_cache.unavailable')
   const homePath = overview?.paths.homePath
-  const worktreesRoot =
-    (snapshot?.environmentRoots.length === 1 ? snapshot.environmentRoots[0] : overview?.paths.worktreesRoot) ?? ''
-
-  const filterTabs: Array<{ id: EnvironmentFilter; label: string; count: number }> = [
-    { id: 'all', label: t('common.all'), count: counts.all },
-    { id: 'pending', label: t('settings.data.local_storage.filter.pending'), count: counts.pending },
-    { id: 'in_use', label: t('settings.data.local_storage.filter.in_use'), count: counts.inUse },
-    { id: 'orphan', label: t('settings.data.local_storage.filter.orphan'), count: counts.orphan }
-  ]
-
-  const safeIds = filteredEnvs.filter((env) => env.status === 'safe').map((env) => env.id)
+  const worktreesRoot = snapshot?.environmentRoots ?? overview?.paths.environmentRoots
   const handleCleanSafe = async () => {
-    if (cleaningSafeRef.current || loadingEnvs || safeIds.length === 0) return
+    if (cleaningSafeRef.current || loadingEnvs || safe.length === 0) return
     cleaningSafeRef.current = true
-    setCleaningSafe(true)
     try {
+      const estimate = safe.every((item) => item.sizeBytes !== null && item.sizeCompleteness === 'complete')
+        ? formatFileSize(safe.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0))
+        : unavailableText
       const confirmed = await popup.confirm({
-        title: t('settings.data.local_storage.action.clean_safe', { count: safeIds.length }),
-        content: t('settings.data.local_storage.modal.ignored_warning'),
+        title: t('settings.data.local_storage.action.clean_safe', { count: safe.length }),
+        content: (
+          <div className="space-y-3">
+            <p className="font-medium">{t('settings.data.local_storage.estimated', { size: estimate })}</p>
+            <ScrollArea className="max-h-[35vh]">
+              <ul className="space-y-2">
+                {safe.map((item) => (
+                  <li key={item.id} className="flex items-baseline justify-between gap-3">
+                    <div className="min-w-0 break-all">
+                      {item.workspaceName && <span className="text-muted-foreground">{item.workspaceName} / </span>}
+                      {item.label ?? item.name}
+                      <div title={item.path} className="truncate text-xs text-muted-foreground">
+                        {shortenHome(item.path, homePath)}
+                      </div>
+                    </div>
+                    <span className="shrink-0 tabular-nums">
+                      {formatBytes(item.sizeBytes, item.sizeCompleteness, unavailableText)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </ScrollArea>
+            <p className="text-destructive">{t('settings.data.local_storage.modal.ignored_warning')}</p>
+          </div>
+        ),
         okText: t('settings.data.local_storage.modal.confirm_delete'),
         cancelText: t('common.cancel'),
         okButtonProps: { danger: true }
       })
       if (!confirmed || !mountedRef.current) return
-      const result = await ipcApi.request('app.local_storage.clean_safe_environments', { environmentIds: safeIds })
-      if (result.failedCount > 0) {
+      setCleaningSafe(true)
+      const result = await ipcApi.request('app.local_storage.clean_safe_environments', {
+        environmentIds: safe.map((item) => item.id)
+      })
+      if (result.failedCount > 0 || result.skippedCount > 0) {
         toast.warning(
           t('settings.data.local_storage.toast.clean_safe_partial', {
             released: result.releasedCount,
             failed: result.failedCount,
+            skipped: result.skippedCount,
             size: formatFileSize(result.freedBytes)
           })
         )
@@ -340,7 +298,6 @@ export function ManagedWorktrees({
   }
 
   const renderManagedRow = (env: LocalStorageManagedEnvironment) => {
-    const displayPath = shortenHome(env.path, homePath)
     const sizeText = formatBytes(env.sizeBytes, env.sizeCompleteness, unavailableText)
 
     return (
@@ -351,25 +308,19 @@ export function ManagedWorktrees({
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <GitBranch className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="truncate font-mono text-[13px] font-medium text-foreground">{env.label ?? env.name}</span>
+            {env.workspaceName && (
+              <span className="max-w-36 truncate text-xs text-muted-foreground" title={env.workspacePath ?? undefined}>
+                {env.workspaceName} /
+              </span>
+            )}
+            <span className="truncate text-sm font-medium text-foreground" title={env.label ?? env.name}>
+              {env.label ?? env.name}
+            </span>
             <StatusBadge status={env.status} />
           </div>
 
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            {env.pathStatus !== 'missing' ? (
-              <button
-                type="button"
-                className="min-w-0 max-w-full cursor-pointer truncate rounded-sm font-mono text-xs text-muted-foreground hover:text-foreground"
-                title={env.path}
-                onClick={() => handleOpenPath(env.path)}>
-                {displayPath}
-              </button>
-            ) : (
-              <span className="min-w-0 max-w-full truncate font-mono text-xs text-muted-foreground" title={env.path}>
-                {displayPath}
-              </span>
-            )}
-
+            <StoragePath path={env.path} home={homePath} missing={env.pathStatus === 'missing'} />
             {env.boundSessions.map((session) => (
               <button
                 key={session.id}
@@ -416,58 +367,36 @@ export function ManagedWorktrees({
           )}
         </div>
 
-        <div className="ml-auto flex shrink-0 items-center gap-1.5 @lg/settings:ml-0">
-          <span className="mr-1 min-w-16 text-right text-xs tabular-nums text-muted-foreground">{sizeText}</span>
-          {env.pathStatus !== 'missing' && (
-            <Tooltip content={t('common.open')} asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="size-8 text-muted-foreground hover:text-foreground"
-                aria-label={t('common.open')}
-                onClick={() => handleOpenPath(env.path)}>
-                <FolderOpen className="size-4" />
-              </Button>
-            </Tooltip>
-          )}
+        <InventoryActions size={sizeText} path={env.pathStatus === 'missing' ? undefined : env.path}>
           {env.status === 'in_use' ? (
             <Tooltip content={t('settings.data.local_storage.worktrees.in_use_tooltip')} asChild>
-              <span className="inline-flex">
-                <Button type="button" variant="outline" size="sm" className="h-8" disabled>
-                  {t('settings.data.local_storage.action.release')}
-                </Button>
-              </span>
+              <span className="text-xs text-muted-foreground">{t('settings.data.local_storage.status.in_use')}</span>
             </Tooltip>
-          ) : env.status === 'missing' ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-8"
-              onClick={() => openReleaseModal({ kind: 'missing', environment: env })}>
-              {t('settings.data.local_storage.action.clean_record')}
-            </Button>
           ) : (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className={cn(
-                'h-8',
-                env.status === 'risky' && 'hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive'
-              )}
-              onClick={() => openReleaseModal({ kind: 'managed', environment: env })}>
-              {t('settings.data.local_storage.action.release')}
+              className="h-8"
+              disabled={loadingEnvs || cleaningSafe}
+              onClick={() =>
+                openReleaseModal({ kind: env.status === 'missing' ? 'missing' : 'managed', environment: env })
+              }>
+              {env.status === 'missing'
+                ? t('settings.data.local_storage.action.clean_record')
+                : env.status === 'unavailable'
+                  ? t('settings.data.local_storage.modal.confirm_keep')
+                  : env.status === 'safe'
+                    ? t('settings.data.local_storage.action.release')
+                    : t('settings.data.local_storage.action.review')}
             </Button>
           )}
-        </div>
+        </InventoryActions>
       </div>
     )
   }
 
   const renderOrphanRow = (dir: LocalStorageOrphanDirectory) => {
-    const displayPath = shortenHome(dir.path, homePath)
     const sizeText = formatBytes(dir.sizeBytes, dir.sizeCompleteness, unavailableText)
 
     return (
@@ -484,96 +413,33 @@ export function ManagedWorktrees({
               </Badge>
             </Tooltip>
           </div>
-          <button
-            type="button"
-            className="min-w-0 max-w-full cursor-pointer truncate rounded-sm font-mono text-xs text-muted-foreground hover:text-foreground"
-            title={dir.path}
-            onClick={() => handleOpenPath(dir.path)}>
-            {displayPath}
-          </button>
+          <StoragePath path={dir.path} home={homePath} />
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-1.5 @lg/settings:ml-0">
-          <span className="mr-1 min-w-16 text-right text-xs tabular-nums text-muted-foreground">{sizeText}</span>
-          <Tooltip content={t('common.open')} asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="size-8 text-muted-foreground hover:text-foreground"
-              aria-label={t('common.open')}
-              onClick={() => handleOpenPath(dir.path)}>
-              <FolderOpen className="size-4" />
-            </Button>
-          </Tooltip>
+        <InventoryActions size={sizeText} path={dir.path}>
           <Button
             type="button"
             variant="outline"
             size="sm"
-            className="h-8 hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+            className="h-8"
+            disabled={loadingEnvs || cleaningSafe}
             onClick={() => openReleaseModal({ kind: 'orphan', directory: dir })}>
-            {t('common.delete')}
+            {t('settings.data.local_storage.action.review')}
           </Button>
-        </div>
+        </InventoryActions>
       </div>
     )
   }
 
   return (
     <>
-      <div className="mb-5 flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 @2xl/settings:mb-6">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="-ml-1.5 size-8 shrink-0 text-muted-foreground hover:text-foreground"
-            aria-label={t('common.back')}
-            title={t('common.back')}
-            onClick={() => onBack()}>
-            <ArrowLeft className="size-4" />
-          </Button>
-          <h1 className="truncate text-xl leading-7 font-semibold tracking-tight text-foreground">
-            {t('settings.data.local_storage.worktrees.title')}
-          </h1>
-          <HelpTooltip content={t('settings.data.local_storage.help')} />
-          <Tooltip content={t('settings.data.local_storage.action.refresh')} asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="size-7 text-muted-foreground hover:text-foreground"
-              aria-label={t('settings.data.local_storage.worktrees.refresh_aria')}
-              onClick={() => void refreshEnvironments()}
-              disabled={loadingEnvs}>
-              <RefreshCw className={cn('size-3.5', loadingEnvs && 'animate-spin')} />
-            </Button>
-          </Tooltip>
-        </div>
-
-        {worktreesRoot && (
-          <div className="flex min-w-0 items-center gap-1">
-            <button
-              type="button"
-              className="min-w-0 cursor-pointer truncate rounded-sm font-mono text-xs text-muted-foreground hover:text-foreground"
-              title={worktreesRoot}
-              onClick={() => handleOpenPath(worktreesRoot)}>
-              {shortenHome(worktreesRoot, homePath)}
-            </button>
-            <Tooltip content={t('settings.data.local_storage.action.copy_path')} asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="size-7 text-muted-foreground hover:text-foreground"
-                aria-label={t('settings.data.local_storage.action.copy_path')}
-                onClick={() => void handleCopyPath(worktreesRoot)}>
-                <Copy className="size-3.5" />
-              </Button>
-            </Tooltip>
-          </div>
-        )}
-      </div>
-
+      <InventoryHeader
+        title={t('settings.data.local_storage.worktrees.title')}
+        roots={worktreesRoot}
+        home={homePath}
+        onBack={onBack}
+        refresh={refresh}
+        loading={loadingEnvs}
+      />
       <SettingGroup
         id="setting-data-local-storage-worktrees"
         theme={theme}
@@ -603,129 +469,33 @@ export function ManagedWorktrees({
           />
         </SettingRow>
         <SettingDivider className={settingsFlatDividerClassName} />
-        {/* Single Toolbar Row */}
-        <div className="flex flex-wrap items-center justify-between gap-2 py-1">
-          <ToggleGroup
-            type="single"
-            size="sm"
-            className="min-w-0 shrink-0"
-            aria-label={t('settings.data.local_storage.filter.label')}
-            value={filter}
-            onValueChange={(value) => {
-              if (value) setFilter(value as EnvironmentFilter)
-            }}>
-            {filterTabs.map((tab) => (
-              <ToggleGroupItem key={tab.id} value={tab.id} className="h-8 gap-1.5 whitespace-nowrap px-2.5 text-xs">
-                <span>{tab.label}</span>
-                <span className="tabular-nums text-muted-foreground">{tab.count}</span>
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            <SearchInput
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              onClear={() => setSearch('')}
-              clearLabel={t('common.clear')}
-              placeholder={t('settings.data.local_storage.search_placeholder')}
-              containerClassName="h-8 w-44 @xl/settings:w-48"
-              className="text-xs"
-            />
+        <InventoryList
+          {...{ state, onChange, refresh, tabs }}
+          loaded={!!snapshot}
+          loading={loadingEnvs}
+          empty={!items.length ? t('settings.data.local_storage.worktrees.empty_all') : undefined}
+          description={t('settings.data.local_storage.worktrees.intro')}
+          matches={visible.length}
+          action={
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className="h-8 shrink-0 whitespace-nowrap"
-              disabled={loadingEnvs || cleaningSafe || safeIds.length === 0}
+              className="h-8"
+              disabled={loadingEnvs || cleaningSafe || !safe.length}
               loading={cleaningSafe}
               onClick={() => void handleCleanSafe()}>
               <Trash2 className="size-3.5" />
-              {t('settings.data.local_storage.action.clean_safe', { count: safeIds.length })}
+              {t('settings.data.local_storage.action.clean_safe', { count: safe.length })}
             </Button>
-          </div>
-        </div>
-        <SettingDivider className={settingsFlatDividerClassName} />
-
-        {loadingEnvs && !snapshot ? (
-          <div className="space-y-3 py-4">
-            {[0, 1, 2].map((index) => (
-              <div key={index} className="flex items-center justify-between gap-4 py-1.5">
-                <div className="min-w-0 flex-1 space-y-2">
-                  <Skeleton className="h-4 w-56 rounded" />
-                  <Skeleton className="h-3 w-80 max-w-full rounded" />
-                </div>
-                <div className="flex shrink-0 items-center gap-2">
-                  <Skeleton className="h-4 w-14 rounded" />
-                  <Skeleton className="h-8 w-16 rounded-md" />
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : groupedEnvs.length === 0 && filteredOrphans.length === 0 ? (
-          <EmptyState
-            compact
-            title={t('settings.data.local_storage.worktrees.empty_title')}
-            description={
-              counts.all === 0
-                ? t('settings.data.local_storage.worktrees.empty_all')
-                : t('settings.data.local_storage.worktrees.empty_filtered')
-            }
-          />
-        ) : (
-          <div className="pt-2">
-            {groupedEnvs.map(([groupLabel, items]) => {
-              const groupBytes = items.reduce((sum, env) => sum + (env.sizeBytes ?? 0), 0)
-              return (
-                <div key={groupLabel} className="mt-5 first:mt-1.5">
-                  <div className="flex items-center justify-between gap-2 pb-1">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="truncate text-xs font-medium text-foreground">{groupLabel}</span>
-                      <span className="rounded bg-muted/70 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
-                        {items.length}
-                      </span>
-                    </div>
-                    <span className="text-xs tabular-nums text-muted-foreground">{formatFileSize(groupBytes)}</span>
-                  </div>
-                  <SettingDivider className="my-1.5 bg-border/60" />
-                  {items.map((env) => (
-                    <div key={env.id}>
-                      {renderManagedRow(env)}
-                      <SettingDivider className="my-1.5 bg-border/60" />
-                    </div>
-                  ))}
-                </div>
-              )
-            })}
-
-            {filteredOrphans.length > 0 && (
-              <div className="mt-5 first:mt-1.5">
-                <div className="flex items-center justify-between gap-2 pb-1">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Folder className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {t('settings.data.local_storage.worktrees.orphan_group')}
-                    </span>
-                    <span className="rounded bg-muted/70 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
-                      {filteredOrphans.length}
-                    </span>
-                  </div>
-                  <span className="text-xs tabular-nums text-muted-foreground">
-                    {formatFileSize(filteredOrphans.reduce((sum, dir) => sum + (dir.sizeBytes ?? 0), 0))}
-                  </span>
-                </div>
-                <SettingDivider className="my-1.5 bg-border/60" />
-                {filteredOrphans.map((dir) => (
-                  <div key={dir.path}>
-                    {renderOrphanRow(dir)}
-                    <SettingDivider className="my-1.5 bg-border/60" />
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+          }>
+          {visible.map((item) => (
+            <div key={'id' in item ? item.id : item.path}>
+              {'status' in item ? renderManagedRow(item) : renderOrphanRow(item)}
+              <SettingDivider className={settingsFlatDividerClassName} />
+            </div>
+          ))}
+        </InventoryList>
       </SettingGroup>
 
       {settingsSlotEntries.map((entry, index) => (

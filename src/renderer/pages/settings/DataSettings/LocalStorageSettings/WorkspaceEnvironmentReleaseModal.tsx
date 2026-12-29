@@ -16,7 +16,8 @@ import {
   DialogTitle,
   Label,
   RadioGroup,
-  RadioGroupItem
+  RadioGroupItem,
+  ScrollArea
 } from '@cherrystudio/ui'
 import { loggerService } from '@logger'
 import { ipcApi } from '@renderer/ipc'
@@ -69,7 +70,7 @@ export const WorkspaceEnvironmentReleaseModal: React.FC<Props> = ({ target, open
   const [inspecting, setInspecting] = useState(false)
   const [inspectFailed, setInspectFailed] = useState(false)
   const [inspection, setInspection] = useState<InspectionState | null>(null)
-  const [mode, setMode] = useState<'delete' | 'keep'>('delete')
+  const [mode, setMode] = useState<'delete' | 'keep'>('keep')
   const [optionValues, setOptionValues] = useState<Record<string, boolean>>({})
   const [submitting, setSubmitting] = useState(false)
 
@@ -85,7 +86,7 @@ export const WorkspaceEnvironmentReleaseModal: React.FC<Props> = ({ target, open
       if (reqId !== reqIdRef.current) return
       setInspection(next)
       setOptionValues(Object.fromEntries(next.options.map((opt) => [opt.id, opt.defaultChecked])))
-      setMode(next.available && !next.inUse ? 'delete' : 'keep')
+      setMode(env.status === 'safe' && next.available && !next.inUse && next.risks.length === 0 ? 'delete' : 'keep')
     } catch (error) {
       if (reqId !== reqIdRef.current) return
       logger.warn('Failed to inspect environment release state', error as Error)
@@ -113,7 +114,7 @@ export const WorkspaceEnvironmentReleaseModal: React.FC<Props> = ({ target, open
       setInspection(null)
       setInspecting(false)
       setOptionValues({})
-      setMode(target.kind === 'missing' ? 'keep' : 'delete')
+      setMode('keep')
     }
   }, [open, target, refreshInspection])
 
@@ -238,7 +239,7 @@ export const WorkspaceEnvironmentReleaseModal: React.FC<Props> = ({ target, open
           </div>
           <p className="leading-5 text-muted-foreground">{t('settings.data.local_storage.modal.repo_notice')}</p>
           {target.repo.hasLocalWork && (
-            <p className="text-destructive">{t('settings.data.local_storage.modal.local_warning')}</p>
+            <Alert type="warning" showIcon description={t('settings.data.local_storage.modal.local_warning')} />
           )}
         </div>
       )
@@ -330,7 +331,7 @@ export const WorkspaceEnvironmentReleaseModal: React.FC<Props> = ({ target, open
           />
         )}
 
-        {!inspecting && isDelete && risks.length > 0 && (
+        {!inspecting && risks.length > 0 && (
           <Alert
             type="warning"
             showIcon
@@ -442,13 +443,15 @@ export const WorkspaceEnvironmentReleaseModal: React.FC<Props> = ({ target, open
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && handleClose()}>
-      <DialogContent size="lg" className="gap-4">
+      <DialogContent size="lg" className="max-h-[90vh] gap-4">
         <DialogHeader>
           <DialogTitle>{renderTitle()}</DialogTitle>
           <DialogDescription className="truncate font-mono text-xs">{renderDescription()}</DialogDescription>
         </DialogHeader>
 
-        {renderBody()}
+        <ScrollArea className="-mx-1 min-h-0" contentProps={{ className: 'p-1' }}>
+          {renderBody()}
+        </ScrollArea>
 
         <DialogFooter>
           <Button type="button" variant="outline" className="h-8" disabled={submitting} onClick={handleClose}>

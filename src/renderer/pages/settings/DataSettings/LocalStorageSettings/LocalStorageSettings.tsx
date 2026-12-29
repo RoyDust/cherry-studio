@@ -29,6 +29,7 @@ import { dataSettingsFirstGroupClassName } from '../dataSettingsStyles'
 import { ClonedRepositories } from './ClonedRepositories'
 import { ManagedWorktrees } from './ManagedWorktrees'
 import { formatBytes, handleOpenPath } from './storageDisplay'
+import { initialInventory } from './StorageInventory'
 import { type LocalStorageReleaseTarget, WorkspaceEnvironmentReleaseModal } from './WorkspaceEnvironmentReleaseModal'
 
 const logger = loggerService.withContext('LocalStorageSettings')
@@ -84,7 +85,8 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
 
   const [overview, setOverview] = useState<LocalStorageOverview | null>(null)
   const [loadingOverview, setLoadingOverview] = useState(true)
-  const [reposExpanded, setReposExpanded] = useState(false)
+  const [repos, setRepos] = useState(initialInventory)
+  const [worktrees, setWorktrees] = useState(initialInventory)
   const [hoveredSegment, setHoveredSegment] = useState<OverviewBarKey | null>(null)
   const [releaseTarget, setReleaseTarget] = useState<LocalStorageReleaseTarget | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
@@ -225,7 +227,7 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
           ]
         : [])
   ]
-  const worktreesRoot = overview?.paths.worktreesRoot
+  const worktreesRoot = overview?.paths.environmentRoots.length === 1 ? overview.paths.environmentRoots[0] : undefined
   const renderCategoryMetric = (key: Exclude<LocalStorageCategoryKey, 'cache_logs'>) => {
     const cat = categoryMap.get(key)
     const sizeLabel = !cat
@@ -249,8 +251,19 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
 
   return (
     <>
-      {activeView === 'worktrees' ? (
+      {activeView === 'repos' ? (
+        <ClonedRepositories
+          state={repos}
+          onChange={setRepos}
+          overview={overview}
+          onBack={() => setActiveView(undefined)}
+          refreshTick={overviewRefreshTick}
+          openReleaseModal={openReleaseModal}
+        />
+      ) : activeView === 'worktrees' ? (
         <ManagedWorktrees
+          state={worktrees}
+          onChange={setWorktrees}
           overview={overview}
           onBack={() => setActiveView(undefined)}
           refreshAll={refreshAll}
@@ -382,18 +395,24 @@ export const LocalStorageSettings: React.FC<LocalStorageSettingsProps> = ({ view
             </SettingRow>
             <SettingDivider className={settingsFlatDividerClassName} />
 
-            <ClonedRepositories
-              color={SEGMENT_COLORS.repos}
-              expanded={reposExpanded}
-              onToggle={() => setReposExpanded((v) => !v)}
-              refreshTick={overviewRefreshTick}
-              overview={overview}
-              metric={renderCategoryMetric('repos')}
-              rowClass={overviewRowClassName('repos')}
-              actionsClass={overviewActionsClassName}
-              onHover={setHoveredSegment}
-              openReleaseModal={openReleaseModal}
-            />
+            <SettingRow
+              id="setting-data-local-storage-repos"
+              className={cn(overviewRowClassName('repos'), 'cursor-pointer')}
+              onClick={() => setActiveView('repos')}>
+              <SettingRowTitle className="gap-2">
+                <span className={cn('size-2 shrink-0 rounded-full', SEGMENT_COLORS.repos)} />
+                {t('settings.data.local_storage.repos.title')}
+              </SettingRowTitle>
+              <div className="ml-auto flex shrink-0 items-center gap-3">
+                {renderCategoryMetric('repos')}
+                <div className={overviewActionsClassName}>
+                  <Button type="button" variant="outline" size="sm" className="h-8 gap-1">
+                    {t('settings.data.local_storage.action.manage')}
+                    <ChevronRight className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+            </SettingRow>
             <SettingDivider className={settingsFlatDividerClassName} />
 
             {/* App data row */}

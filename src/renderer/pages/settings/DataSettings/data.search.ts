@@ -72,6 +72,7 @@ export const entries: SettingsSearchEntry[] = [
   {
     anchorId: 'local-storage-repos',
     titleKey: 'settings.data.local_storage.repos.title',
+    view: 'repos',
     panel: 'local_storage',
     groupKey: 'settings.data.local_storage.title',
     aliases: ['cloned repos', 'git repos', '克隆仓库']
