@@ -288,6 +288,15 @@ describe('LocalStorageService', () => {
         boundSessions: []
       }
     ])
+    providerListReposMock.mockResolvedValue([
+      {
+        name: 'repo',
+        displayPath: 'github.com/org/repo',
+        path: normalRepo,
+        hasActiveCloneLock: false,
+        inUse: false
+      }
+    ])
 
     const overview = await service.inspectOverview()
     const byKey = Object.fromEntries(overview.categories.map((c) => [c.key, c.bytes]))
@@ -298,6 +307,12 @@ describe('LocalStorageService', () => {
     expect(byKey.dependencies).toBe(440) // 280 + 70 + 90
     expect(byKey.cache_logs).toBe(175)
     expect(providerListReposMock).not.toHaveBeenCalled()
+    expect((await service.listRepos())[0]).toMatchObject({
+      pluginId: 'test.storage',
+      providerId: 'test-repos',
+      sizeBytes: 300,
+      inUse: true
+    })
     expect(cacheInspectWithOverlapMock).toHaveBeenCalledWith(
       ['normal_cache', 'site_data', 'orphaned_data', 'logs', 'legacy_v1'],
       { excludedPaths: expect.any(Set) }

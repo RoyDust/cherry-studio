@@ -13,6 +13,7 @@ import { workspaceEnvironmentService } from '@main/ai/agents/WorkspaceEnvironmen
 import { cacheCleanupService, measurePaths } from '@main/services/cacheCleanup'
 import type {
   LocalStorageCategoryUsage,
+  LocalStorageClonedRepo,
   LocalStorageCompleteness,
   LocalStorageEnvironmentsSnapshot,
   LocalStorageEnvironmentStatus,
@@ -23,6 +24,7 @@ import type {
 import { Semaphore } from '@shared/utils/async'
 
 import { inspectEnvironmentPathStatus } from './environmentActivity'
+import { storageClaims, overlapsClaims } from './storageClaims'
 import { resolveStorageRoots, storageOwner } from './storageRoots'
 
 const logger = loggerService.withContext('LocalStorageService')
@@ -184,6 +186,39 @@ export class LocalStorageService {
       },
       cacheGroups: cacheInspection.results
     }
+  }
+
+  async listRepos(): Promise<LocalStorageClonedRepo[]> {
+    const roots = await resolveStorageRoots()
+    const registry = application.get('PluginRegistryService')
+    const batches = await Promise.all(
+      roots.repos.map(async (entry) => {
+        try {
+          const repos = await registry.runPluginOperation(entry.pluginId, (ctx) => entry.provider.listRepos(ctx))
+          return repos
+            .filter((repo) => storageOwner(roots, repo.path) === entry)
+            .map((repo) => ({ ...repo, pluginId: entry.pluginId, providerId: entry.provider.id }))
+        } catch (error) {
+          logger.warn('Could not inspect managed repositories', { pluginId: entry.pluginId, error })
+          return []
+        }
+      })
+    )
+    const claims = storageClaims().map(resolvePathVariantsSafe)
+    const storage = application.get('AgentWorkspaceStorageService')
+    return mapWithConcurrency(
+      batches.flat().sort((a, b) => a.path.localeCompare(b.path)),
+      ENV_INSPECT_CONCURRENCY,
+      async (repo) => {
+        const measure = await measurePaths([{ item: repo.path, path: repo.path }])
+        return {
+          ...repo,
+          sizeBytes: measure.issues.length && !measure.bytes ? null : measure.bytes,
+          sizeCompleteness: measure.issues.length ? ('partial' as const) : ('complete' as const),
+          inUse: repo.inUse || overlapsClaims(repo.path, claims) || storage.hasOverlappingReservation(repo.path)
+        }
+      }
+    )
   }
 
   async listEnvironments(): Promise<LocalStorageEnvironmentsSnapshot> {

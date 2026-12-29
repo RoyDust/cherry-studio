@@ -55,6 +55,7 @@ export const appHandlers: IpcHandlersFor<typeof appRequestSchemas> = {
   'app.cache_cleanup.inspect': async ({ groups }) => cacheCleanupService.inspect(groups),
   'app.cache_cleanup.run': async ({ groups }) => cacheCleanupService.run(groups),
   'app.local_storage.inspect_overview': async () => localStorageService.inspectOverview(),
+  'app.local_storage.list_repos': async () => localStorageService.listRepos(),
   'app.local_storage.list_environments': async () => localStorageService.listEnvironments(),
   'app.relaunch': async () => application.relaunch(),
   'app.path.resolve': async (filePath) => path.resolve(untildify(filePath)),
