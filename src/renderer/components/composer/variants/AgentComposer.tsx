@@ -90,7 +90,10 @@ import {
 import type { ComposerAttachment } from '@renderer/utils/message/composerAttachment'
 import { createComposerFileTokenSourceId } from '@renderer/utils/message/composerFileTokenSource'
 import { resolveReasoningEffortForModel } from '@renderer/utils/model'
-import { AGENT_RUNTIME_CAPABILITIES } from '@shared/ai/agentRuntimeCapabilities'
+import {
+  AGENT_RUNTIME_CAPABILITIES,
+  resolveEffectiveLocalRuntimeCapabilities
+} from '@shared/ai/agentRuntimeCapabilities'
 import type { AgentSessionFollowup } from '@shared/ai/agentSessionFollowups'
 import {
   AGENT_SESSION_RUNTIME_CONTROLS_CACHE_KEY,
@@ -1004,9 +1007,12 @@ const AgentComposerInner = ({
   const serviceTier = activeServiceTierOverride?.value ?? canonicalServiceTier
   const [fastMode, setFastMode] = useState(false)
   const capabilities = agent ? AGENT_RUNTIME_CAPABILITIES[agent.type] : undefined
-  const supportsCherrySkills = capabilities?.skills !== false
-  const supportsCherryMcp = capabilities?.mcp !== false
-  const supportsKnowledgeBases = capabilities?.knowledgeBases !== false
+  const localEffectiveCaps =
+    agent?.type === 'local' ? resolveEffectiveLocalRuntimeCapabilities(agent.localRuntime) : undefined
+  const supportsLocalSessionMcp = localEffectiveCaps?.supportsSessionMcp ?? true
+  const supportsCherrySkills = capabilities ? capabilities.skills && supportsLocalSessionMcp : true
+  const supportsCherryMcp = capabilities ? capabilities.mcp && supportsLocalSessionMcp : true
+  const supportsKnowledgeBases = capabilities ? capabilities.knowledgeBases && supportsLocalSessionMcp : true
   const [selectedSkills, setSelectedSkills] = useState<LocalSkill[]>(() =>
     supportsCherrySkills ? getCachedSkillTokens(initialDraft.tokens).map(getSkillFromCachedToken) : []
   )
