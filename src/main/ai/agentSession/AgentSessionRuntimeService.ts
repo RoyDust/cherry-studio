@@ -6,12 +6,7 @@ import { isToolUIPart } from 'ai'
 import { v7 as uuidv7 } from 'uuid'
 
 import { application } from '@application'
-import {
-  hasProductInputId,
-  runtimeId,
-  type SubmitResult,
-  type ThreadContextUsage
-} from '@cherrystudio/agent-runtime'
+import { hasProductInputId, runtimeId, type SubmitResult, type ThreadContextUsage } from '@cherrystudio/agent-runtime'
 import { isAgentFullAccessMode, requiresPermissionConfirmation } from '@cherrystudio/agent-runtime/cli'
 import type { AgentSessionContextRow } from '@data/db/schemas/agentSessionContext'
 import type { DbOrTx } from '@data/db/types'
@@ -511,6 +506,8 @@ type AgentSessionRuntimeEntry = {
   deferredPlacements?: (readonly string[])[]
   recoveryHeadless?: boolean
   compactionAnchorId?: string
+  /** One-shot rollover exclusion passed to the next driver connect without detaching the old context. */
+  pendingRolloverExcludeContextId?: string
   /** Native answers can arrive while their queued placement still awaits a reply. */
   pendingRunCheckpoints?: Map<string, RuntimeForkAnchor>
   /** Pending input outcomes share one aggregate per Run provisionally settled by a queued placement. */
@@ -3695,7 +3692,9 @@ export class AgentSessionRuntimeService extends BaseService {
     for (const failed of [...(this.failedClosures.get(entry.sessionId) ?? [])]) {
       await this.closeRuntimeConnection(failed, entry.sessionId, entry.agentType === 'pi-durable')
     }
-    this.hydrateResumeToken(entry)
+    const excludeContextId = entry.pendingRolloverExcludeContextId
+    entry.pendingRolloverExcludeContextId = undefined
+    if (!excludeContextId) this.hydrateResumeToken(entry)
     if (!this.isCurrentEntry(entry)) return false
     // A prewarmed native session belongs to its original directory, even before the first input.
     if (entry.localWorkingDirectory && entry.localWorkingDirectory !== target.localWorkingDirectory) {
@@ -3717,9 +3716,13 @@ export class AgentSessionRuntimeService extends BaseService {
       useAgentDefaultModel: target.useAgentDefaultModel,
       ...(target.localPermissionMode ? { localPermissionMode: target.localPermissionMode } : {}),
       ...(target.permissionModeOverride ? { permissionModeOverride: target.permissionModeOverride } : {}),
-      resumeToken: entry.lastResumeToken,
+      ...(excludeContextId
+        ? { excludeContextId }
+        : {
+            resumeToken: entry.lastResumeToken,
+            nativeSessionId: agentSessionMessageService.getNativeSessionId(entry.sessionId, entry.branchHead)
+          }),
       trace: this.sessionTraceContext(entry, target.modelId),
-      nativeSessionId: agentSessionMessageService.getNativeSessionId(entry.sessionId, entry.branchHead),
       branchHead: entry.branchHead,
       ...this.inputCallbacks(entry, attemptId),
       ...(entry.agentType === 'local'
@@ -5763,6 +5766,8 @@ export class AgentSessionRuntimeService extends BaseService {
 
       // Single-shot pre-admission rollover strictly before `turn-admitted` when a `resume_with_delta`
       // context lacks useful headroom and a fresh context provides strictly more room.
+      // Never detach `oldContextId` globally: sibling branches sharing it keep their native continuation,
+      // and `activateContextTx` reclaims unreferenced same-backend roots automatically while preserving nativeThreadId.
       if (budgetDecision.mode === 'rollover-fresh') {
         const oldContextId = connection.contextId
         logger.info('Rolling over near-full resume_with_delta context to a fresh context before admission', {
@@ -5771,11 +5776,17 @@ export class AgentSessionRuntimeService extends BaseService {
           deltaHeadroom: budgetDecision.deltaHeadroom,
           freshHeadroom: budgetDecision.freshHeadroom
         })
-        application.get('DbService').withWriteTx((tx) => childContexts.detachBranchTx(tx, oldContextId))
         this.invalidateContextUsage(entry)
         entry.lastResumeToken = undefined
+        entry.pendingRolloverExcludeContextId = oldContextId
         this.closeConnectionAsync(entry)
-        if (!(await this.ensureConnection(entry))) return
+        try {
+          if (!(await this.ensureConnection(entry))) return
+        } finally {
+          if (entry.pendingRolloverExcludeContextId === oldContextId) {
+            entry.pendingRolloverExcludeContextId = undefined
+          }
+        }
         if (
           !this.isCurrentEntry(entry) ||
           entry.stopping ||
