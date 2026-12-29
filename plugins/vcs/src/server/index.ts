@@ -4,6 +4,7 @@ import { type CallContext, defineServerPlugin, implement } from '@cherrystudio/p
 import {
   agentContextProviderHook,
   agentWorkspaceProvisionerToken,
+  agentWorkspaceStorageProviderToken,
   agentTurnAfterHook,
   agentTurnBeforeHook
 } from '@cherrystudio/plugin-sdk/server/agent'
@@ -27,6 +28,7 @@ import { readVcsSettings, resolveWorktreesRoot } from './settings'
 import { surfaces } from './surfaces'
 import { createTurnSnapshotManager } from './turnSnapshots'
 import { createGitVcsProvider } from './vcsProvider'
+import { createWorkspaceStorageProvider } from './workspaceStorageProvider'
 import { createWorktreeProvisioner, resolveWorktreeDefaultBase } from './worktreeProvisioner'
 
 export default defineServerPlugin({
@@ -79,6 +81,10 @@ export default defineServerPlugin({
         writeProjectDefaultBase: (workspaceId, defaultBase) =>
           writeWorkspaceDefaultBase(ctx.storage, workspaceId, defaultBase)
       })
+    )
+    ctx.registerProvider(
+      agentWorkspaceStorageProviderToken,
+      createWorkspaceStorageProvider({ defaultWorktreesRoot, getSettings, logger: ctx.logger })
     )
     ctx.hooks.tap(agentContextProviderHook, createGitContextProvider(git, { getSettings }))
 
