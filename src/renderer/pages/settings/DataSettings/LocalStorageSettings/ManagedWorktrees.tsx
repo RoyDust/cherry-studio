@@ -27,10 +27,11 @@ import {
   ToggleGroupItem,
   Tooltip
 } from '@cherrystudio/ui'
+import { usePreference } from '@data/hooks/usePreference'
 import { loggerService } from '@logger'
 import { ErrorBoundary } from '@renderer/components/ErrorBoundary'
 import { PluginSchemaSettingsSection } from '@renderer/components/plugins/PluginSchemaSettingsSection'
-import { SettingDivider, SettingGroup } from '@renderer/components/SettingsPrimitives'
+import { SettingDivider, SettingGroup, SettingRow, SettingRowTitle } from '@renderer/components/SettingsPrimitives'
 import { useTheme } from '@renderer/hooks/useTheme'
 import { ipcApi, useIpcOn } from '@renderer/ipc'
 import { settingsFlatDividerClassName } from '@renderer/pages/settings/settingsStyles'
@@ -50,6 +51,7 @@ import type {
   LocalStorageOverview
 } from '@shared/types/localStorage'
 
+import { DataSettingsSelect } from '../DataSettingsSelect'
 import { dataSettingsFirstGroupClassName } from '../dataSettingsStyles'
 import { formatBytes, shortenHome, handleOpenPath } from './storageDisplay'
 import { type LocalStorageReleaseTarget } from './WorkspaceEnvironmentReleaseModal'
@@ -125,6 +127,9 @@ function StatusBadge({ status }: { readonly status: LocalStorageManagedEnvironme
   }
 }
 
+/** Auto-release windows for idle, clean managed worktrees, in days (0 = off). */
+export const WORKTREE_AUTO_RELEASE_DAYS = [0, 7, 14, 30, 90] as const
+
 export function ManagedWorktrees({
   overview,
   onBack,
@@ -149,6 +154,22 @@ export function ManagedWorktrees({
     return uiPluginRegistry.getExtensions(localStorageSettingsSlot)
   }, [pluginSnapshot.version])
 
+  const [worktreeAutoReleaseDays, setWorktreeAutoReleaseDays] = usePreference(
+    'data.local_storage.worktree_auto_release_days'
+  )
+  const [saving, setSaving] = useState(false)
+  const saveRetention = async (days: number) => {
+    if (saving) return
+    setSaving(true)
+    try {
+      await setWorktreeAutoReleaseDays(days)
+    } catch (error) {
+      logger.warn('Could not save worktree retention', error as Error)
+      toast.error(t('settings.data.local_storage.toast.action_failed'))
+    } finally {
+      if (mountedRef.current) setSaving(false)
+    }
+  }
   const [snapshot, setSnapshot] = useState<LocalStorageEnvironmentsSnapshot | null>(null)
   const [loadingEnvs, setLoadingEnvs] = useState(true)
   const [filter, setFilter] = useState<EnvironmentFilter>('all')
@@ -560,6 +581,28 @@ export function ManagedWorktrees({
         className={cn(dataSettingsFirstGroupClassName, 'scroll-mt-6')}>
         <SettingDivider className={settingsFlatDividerClassName} />
 
+        <SettingRow id="setting-data-local-storage-auto-release" className="scroll-mt-6">
+          <div className="min-w-0 flex-1 space-y-0.5 pr-4">
+            <SettingRowTitle>{t('settings.data.local_storage.auto_release.label')}</SettingRowTitle>
+            <p className="text-xs leading-5 text-muted-foreground">
+              {t('settings.data.local_storage.auto_release.description')}
+            </p>
+          </div>
+          <DataSettingsSelect
+            label={t('settings.data.local_storage.auto_release.label')}
+            value={worktreeAutoReleaseDays}
+            disabled={saving}
+            onChange={(value) => void saveRetention(value)}
+            options={WORKTREE_AUTO_RELEASE_DAYS.map((days) => ({
+              value: days,
+              label:
+                days === 0
+                  ? t('settings.data.local_storage.auto_release.off')
+                  : t('settings.data.local_storage.auto_release.days', { days })
+            }))}
+          />
+        </SettingRow>
+        <SettingDivider className={settingsFlatDividerClassName} />
         {/* Single Toolbar Row */}
         <div className="flex flex-wrap items-center justify-between gap-2 py-1">
           <ToggleGroup

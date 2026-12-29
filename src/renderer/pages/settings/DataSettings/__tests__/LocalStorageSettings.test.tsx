@@ -841,4 +841,31 @@ describe('LocalStorageSettings', () => {
       expect(legacyRow.textContent).toContain('settings.data.clear_cache.total_partial')
     })
   })
+  it('renders auto-release retention select and updates preference value', async () => {
+    render(<LocalStorageSettings view="worktrees" />)
+    await waitFor(() =>
+      expect(screen.getByLabelText('settings.data.local_storage.auto_release.label')).toBeInTheDocument()
+    )
+
+    const select = screen.getByLabelText('settings.data.local_storage.auto_release.label')
+    expect(select).toHaveValue('0')
+    expect(screen.getByRole('option', { name: 'settings.data.local_storage.auto_release.off' })).toBeInTheDocument()
+
+    fireEvent.change(select, { target: { value: '14' } })
+    expect(setPreferenceMock).toHaveBeenCalledWith(14)
+  })
+
+  it('reports rejected retention writes and keeps the last saved value', async () => {
+    setPreferenceMock.mockRejectedValueOnce(new Error('write failed'))
+    const failure = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    try {
+      render(<LocalStorageSettings view="worktrees" />)
+      const select = await screen.findByLabelText('settings.data.local_storage.auto_release.label')
+      fireEvent.change(select, { target: { value: '7' } })
+      await waitFor(() => expect(failure).toHaveBeenCalledWith('settings.data.local_storage.toast.action_failed'))
+      expect(select).toHaveValue('0')
+    } finally {
+      failure.mockRestore()
+    }
+  })
 })

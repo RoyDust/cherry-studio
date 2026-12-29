@@ -307,9 +307,15 @@ provisioner's own opaque lifecycle/release `state` is stored on the host row in
 `plugin.clear_data` until `releasedAt` is set), while optional plugin-owned
 annotations live in `plugin_entity_state` on entity type
 `workspace_environment` (purged on `plugin.clear_data` or environment deletion).
-Plugins contribute an `AgentWorkspaceProvisioner` through
-`agentWorkspaceProvisionerToken` (`@cherrystudio/plugin-sdk/server/agent`); the
-host never interprets the directory.
+Provisioning, workspace storage and repository storage are independent plugin
+capabilities in @cherrystudio/plugin-sdk/server/agent. Register them with
+agentWorkspaceProvisionerToken, agentWorkspaceStorageProviderToken and
+agentRepositoryStorageProviderToken respectively. Each root belongs to its
+plugin and provider ID. StorageRemovalService rejects ambiguous ownership,
+reserves the directory and rechecks live claims before a provider can remove it.
+The host checks paths, sizes and filesystem timestamps. It never interprets
+directory contents or `provisioner_state_json`. The provisioner interprets its
+own metadata and can return display labels through `describeState()`.
 
 `WorkspaceEnvironmentService` owns creation, binding, and release. Native renderer
 commands use `agent.workspace.environment.*` and receive progress through
@@ -320,7 +326,9 @@ window, matched by call ID. Disabling the caller cancels pending creation. Closi
 or pooling its window also cancels the request.
 
 - **Create** validates the provisioner options, runs `provision` outside any
-  transaction, then
+  transaction (acquiring an `AgentWorkspaceStorageService.reserveEnvironmentPath`
+  lock via `reserveDirectory`, validated with `AbsoluteFilePathSchema`, before
+  creating directories on disk), then
   inserts the `agent_workspace_environment` row with `provisioner_state_json`,
   creates or binds the Session (`workspaceId` stays on the logical workspace while
   `environmentId` points to the environment), and applies optional `entityWrites`
@@ -344,10 +352,28 @@ or pooling its window also cancels the request.
   (evaluated outside `withWriteTx` with per-path permission isolation) and hold
   a workspace storage path reservation across async provider checks and
   deletion. Release clears `provisioner_state_json` and sets `releasedAt` in
-  one transaction. With `keepFiles` the host only stops tracking the directory
-  and leaves it to the user, which also works while the provisioning plugin is
-  inactive. Otherwise the provisioner's `release` removes it; without `force`
-  the host refuses while `inspectRelease` reports risks.
+  one transaction, broadcasting `app.local_storage.changed` (including when the
+  parent `workspaceId` was detached) alongside `agent.workspace.environment.changed`
+  when `workspaceId` is present. With `keepFiles` the host only stops tracking
+  the directory and leaves it to the user, which also works while the
+  provisioning plugin is inactive or the directory is inaccessible. Otherwise
+  the provisioner's `release` removes it. Without `force` the host refuses while
+  `inspectRelease` reports risks.
+- **Local storage** uses `LocalStorageService` for sizing and on-demand
+  inventories. Batch cleanup takes the confirmed environment IDs and rechecks
+  eligibility. WorkspaceEnvironmentCleanupService serializes both manual and scheduled runs and rechecks eligibility before calling WorkspaceEnvironmentService.release. The Git plugin can
+  remove ignored files during manual release, which the confirmation explains.
+- **Scheduled retention** defaults to off. `WorkspaceEnvironmentRetentionService`
+  registers a 12-hour JobManager schedule and queues a sweep when the user
+  selects 7, 14, 30 or 90 days. The job respects backup quiescing. A policy
+  change or shutdown invalidates pending releases. Shutdown waits for running
+  sweeps to settle.
+- **Unattended release** requires `supportsUnattendedRelease: true`. The host
+  checks references, record age, inspection risks and filesystem activity.
+  It passes the cutoff and a live policy check to the provisioner. Git verifies
+  its registration, lock, metadata timestamps and local changes, including
+  ignored files. Both sides check the policy before dispatch. A policy change
+  cannot undo a Git command that has already started.
 - **Purging Sessions** and deleting Agents or workspaces only detach references.
   The host records the detachment time in the same transaction as the change.
   The environment and directory remain available after the final reference is
