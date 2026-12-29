@@ -14,7 +14,8 @@ const {
   requestRelocationMock,
   localStorageInspectOverviewMock,
   localStorageListEnvironmentsMock,
-  localStorageCleanSafeMock
+  localStorageCleanSafeMock,
+  localStorageRemoveOrphanMock
 } = vi.hoisted(() => ({
   appGetMock: vi.fn(),
   appGetPathMock: vi.fn(),
@@ -26,7 +27,8 @@ const {
   requestRelocationMock: vi.fn(),
   localStorageInspectOverviewMock: vi.fn(),
   localStorageListEnvironmentsMock: vi.fn(),
-  localStorageCleanSafeMock: vi.fn()
+  localStorageCleanSafeMock: vi.fn(),
+  localStorageRemoveOrphanMock: vi.fn()
 }))
 
 vi.mock('@application', () => ({
@@ -51,7 +53,10 @@ vi.mock('@main/services/localStorage', () => ({
     inspectOverview: localStorageInspectOverviewMock,
     listEnvironments: localStorageListEnvironmentsMock
   },
-  workspaceEnvironmentCleanupService: { cleanSafeEnvironments: localStorageCleanSafeMock }
+  workspaceEnvironmentCleanupService: { cleanSafeEnvironments: localStorageCleanSafeMock },
+  storageRemovalService: {
+    removeOrphanDirectory: localStorageRemoveOrphanMock
+  }
 }))
 vi.mock('electron', () => ({
   app: { getVersion: () => '1.0.0', isPackaged: true },
@@ -202,5 +207,11 @@ describe('appHandlers', () => {
       appHandlers['app.local_storage.clean_safe_environments']({ environmentIds: ['id'] }, ctx)
     ).resolves.toBe(cleanResult)
     expect(localStorageCleanSafeMock).toHaveBeenCalledWith(['id'])
+
+    await appHandlers['app.local_storage.remove_orphan_directory'](
+      { path: '/wt/orphan', pluginId: 'builtin.vcs', providerId: 'env' },
+      ctx
+    )
+    expect(localStorageRemoveOrphanMock).toHaveBeenCalledWith('/wt/orphan', 'builtin.vcs', 'env')
   })
 })

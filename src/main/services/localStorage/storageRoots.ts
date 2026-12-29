@@ -29,6 +29,7 @@ export async function resolveStorageRoots() {
       environments.map(async ({ pluginId, provider }) => {
         const roots = await registry.runPluginOperation(pluginId, (ctx) => provider.getRoots(ctx))
         return {
+          kind: 'workspace' as const,
           pluginId,
           provider,
           root: absolute(roots.defaultEnvironmentsRoot),
@@ -39,7 +40,7 @@ export async function resolveStorageRoots() {
     Promise.allSettled(
       repositories.map(async ({ pluginId, provider }) => {
         const root = await registry.runPluginOperation(pluginId, (ctx) => provider.getRoot(ctx))
-        return { pluginId, provider, root: absolute(root) }
+        return { kind: 'repository' as const, pluginId, provider, root: absolute(root) }
       })
     )
   ])
@@ -80,5 +81,10 @@ export function storageOwner(roots: StorageRoots, targetPath: string) {
   const [owner] = owners
   if (entries.some((entry) => entry !== owner && containsResolvedPath(target, resolvePathVariantsSafe(entry.root))))
     return
+  // A custom root can veto removal even though it never authorizes orphan discovery.
+  for (const entry of roots.workspaces) {
+    const active = resolvePathVariantsSafe(entry.active)
+    if (containsResolvedPath(target, active) || (entry !== owner && containsResolvedPath(active, target))) return
+  }
   return owner
 }

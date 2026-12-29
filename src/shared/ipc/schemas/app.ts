@@ -203,6 +203,10 @@ export const appRequestSchemas = {
     input: z.strictObject({ environmentIds: z.array(z.string().min(1).max(200)).min(1) }),
     output: localStorageCleanSafeResultSchema
   }),
+  'app.local_storage.remove_orphan_directory': defineRoute({
+    input: z.strictObject({ path: z.string().min(1), pluginId: z.string().min(1), providerId: z.string().min(1) }),
+    output: z.void()
+  }),
 
   'app.relaunch': defineRoute({ input: z.void(), output: z.void() }),
   // `resolve` expands a leading `~` to the home directory before resolving to an absolute path.

@@ -9,7 +9,11 @@ import { isWin } from '@main/core/platform'
 import { cacheCleanupService } from '@main/services/cacheCleanup'
 import { requestDataReset } from '@main/services/dataReset'
 import { desktopRegionService } from '@main/services/DesktopRegionService'
-import { localStorageService, workspaceEnvironmentCleanupService } from '@main/services/localStorage'
+import {
+  localStorageService,
+  workspaceEnvironmentCleanupService,
+  storageRemovalService
+} from '@main/services/localStorage'
 import { regionService } from '@main/services/RegionService'
 import { inspectUserDataRelocationTarget, requestUserDataRelocation } from '@main/services/userDataRelocation'
 import { isSameOrInside } from '@main/utils/file'
@@ -59,6 +63,8 @@ export const appHandlers: IpcHandlersFor<typeof appRequestSchemas> = {
   'app.local_storage.list_environments': async () => localStorageService.listEnvironments(),
   'app.local_storage.clean_safe_environments': async ({ environmentIds }) =>
     workspaceEnvironmentCleanupService.cleanSafeEnvironments(environmentIds),
+  'app.local_storage.remove_orphan_directory': async ({ path: targetPath, pluginId, providerId }) =>
+    storageRemovalService.removeOrphanDirectory(targetPath, pluginId, providerId),
 
   'app.relaunch': async () => application.relaunch(),
   'app.path.resolve': async (filePath) => path.resolve(untildify(filePath)),

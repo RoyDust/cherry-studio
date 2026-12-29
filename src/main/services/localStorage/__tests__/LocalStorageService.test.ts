@@ -4,8 +4,12 @@ import path from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { PluginError, PluginErrorCode } from '@cherrystudio/plugin-sdk'
 import type * as AgentWorkspaceEnvironmentServiceModule from '@data/services/AgentWorkspaceEnvironmentService'
 import type * as CacheCleanupModule from '@main/services/cacheCleanup'
+import { localStorageErrorCodes } from '@shared/ipc/errors/localStorage'
+
+import { storageRemovalService } from '../StorageRemovalService'
 
 const {
   getPathMock,
@@ -319,6 +323,75 @@ describe('LocalStorageService', () => {
       ['normal_cache', 'site_data', 'orphaned_data', 'logs', 'legacy_v1'],
       { excludedPaths: expect.any(Set) }
     )
+  })
+
+  it('rechecks owner identity and all path claims while reserving a directory', async () => {
+    const target = path.join(worktreesRoot, 'orphan')
+    await fs.mkdir(target, { recursive: true })
+    const release = vi.fn()
+    reserveEnvironmentPathMock.mockReturnValue(release)
+    const remove = () => storageRemovalService.removeOrphanDirectory(target, 'test.storage', 'test-storage')
+    await expect(storageRemovalService.removeOrphanDirectory(target, 'test.storage', 'stale')).rejects.toMatchObject({
+      code: localStorageErrorCodes.UNSAFE_TARGET
+    })
+    listStorageClaimsMock.mockReturnValueOnce([{ path: target }])
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_IN_USE })
+    getProviderEntriesMock.mockReturnValueOnce(
+      ['test-storage', 'other'].map((id) => ({
+        pluginId: 'test.storage',
+        provider: { id, getRoots: providerGetRootsMock }
+      }))
+    )
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.UNSAFE_TARGET })
+    expect(providerRemoveOrphanMock).not.toHaveBeenCalled()
+    expect(release).toHaveBeenCalledTimes(3)
+    providerRemoveOrphanMock.mockRejectedValueOnce(new PluginError(PluginErrorCode.NOT_FOUND, 'missing'))
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_NOT_FOUND })
+    await remove()
+    expect(broadcastMock).toHaveBeenCalledWith('app.local_storage.changed', { reason: 'orphan_removed' })
+    expect(release).toHaveBeenCalledTimes(5)
+  })
+
+  it('blocks removal when another provider uses the target as its custom root', async () => {
+    const target = path.join(worktreesRoot, 'orphan')
+    await fs.mkdir(target, { recursive: true })
+    getProviderEntriesMock.mockReturnValueOnce([
+      {
+        pluginId: 'test.storage',
+        provider: {
+          id: 'test-storage',
+          getRoots: providerGetRootsMock,
+          removeOrphanDirectory: providerRemoveOrphanMock
+        }
+      },
+      {
+        pluginId: 'other.storage',
+        provider: {
+          id: 'other',
+          getRoots: async () => ({ defaultEnvironmentsRoot: outsideDir, activeEnvironmentsRoot: target })
+        }
+      }
+    ])
+    await expect(
+      storageRemovalService.removeOrphanDirectory(target, 'test.storage', 'test-storage')
+    ).rejects.toMatchObject({
+      code: localStorageErrorCodes.UNSAFE_TARGET
+    })
+    expect(providerRemoveOrphanMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects a reserved or stale directory before calling the plugin', async () => {
+    const target = path.join(worktreesRoot, 'orphan')
+    const remove = () => storageRemovalService.removeOrphanDirectory(target, 'test.storage', 'test-storage')
+    reserveEnvironmentPathMock.mockImplementationOnce(() => {
+      throw new Error('busy')
+    })
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_IN_USE })
+    await expect(remove()).rejects.toMatchObject({ code: localStorageErrorCodes.TARGET_NOT_FOUND })
+    await expect(
+      storageRemovalService.removeOrphanDirectory(outsideDir, 'test.storage', 'test-storage')
+    ).rejects.toMatchObject({ code: localStorageErrorCodes.UNSAFE_TARGET })
+    expect(providerRemoveOrphanMock).not.toHaveBeenCalled()
   })
 
   it('omits reserved paths from orphan discovery and obtains environment labels via provisioner describeState', async () => {
