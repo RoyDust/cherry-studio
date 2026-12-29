@@ -6,6 +6,7 @@ import { application } from '@application'
 import { PluginError, PluginErrorCode, type StandardSchemaV1 } from '@cherrystudio/plugin-sdk'
 import {
   type AgentWorkspaceProvisioner,
+  type UnattendedRelease,
   agentWorkspaceProvisionerToken,
   type WorkspaceEnvironmentProgress,
   type WorkspaceEnvironmentReleaseOption,
@@ -310,7 +311,8 @@ export class WorkspaceEnvironmentService {
   /** `excludeSessionId` is a session about to be deleted, so it does not count as using the environment. */
   async inspectRelease(
     environmentId: string,
-    excludeSessionId?: string
+    excludeSessionId?: string,
+    inspectOptions?: { readonly unattended?: UnattendedRelease }
   ): Promise<WorkspaceEnvironmentReleaseInspection> {
     const environment = this.getUnreleased(environmentId)
     const inUse =
@@ -320,7 +322,7 @@ export class WorkspaceEnvironmentService {
     const { pluginId, provisionerId } = environment
     const unavailable = { available: false, inUse, pluginId, risks: [], options: [] }
     const resolved = this.findProvisioner(pluginId, provisionerId)
-    if (!resolved) return unavailable
+    if (!resolved || (inspectOptions?.unattended && !resolved.provider.supportsUnattendedRelease)) return unavailable
     const state = await this.readState(environment.id, resolved)
     if (!state.ok) {
       logger.warn(`Workspace environment ${environmentId} has invalid provisioner state: ${state.message}`)
@@ -331,7 +333,8 @@ export class WorkspaceEnvironmentService {
         resolved.provider.inspectRelease(
           {
             path: environment.path,
-            state: state.value
+            state: state.value,
+            ...(inspectOptions?.unattended !== undefined ? { unattended: inspectOptions.unattended } : {})
           },
           ctx
         )
@@ -357,6 +360,7 @@ export class WorkspaceEnvironmentService {
       readonly force: boolean
       readonly options: Readonly<Record<string, boolean>>
       readonly confirmedRisks?: readonly WorkspaceEnvironmentReleaseRisk[]
+      readonly unattended?: UnattendedRelease
     }
   ): Promise<void> {
     const releaseReservation = agentWorkspaceEnvironmentService.acquireReleaseReservation(environmentId)
@@ -381,7 +385,7 @@ export class WorkspaceEnvironmentService {
       const { pluginId, provisionerId } = environment
       if (!input.keepFiles) {
         const resolved = this.findProvisioner(pluginId, provisionerId)
-        if (!resolved) {
+        if (!resolved || (input.unattended && !resolved.provider.supportsUnattendedRelease)) {
           throw new IpcError(
             WorkspaceEnvironmentErrorCode.PROVISIONER_NOT_FOUND,
             `Provisioner "${pluginId}:${provisionerId}" is not available`
@@ -397,7 +401,8 @@ export class WorkspaceEnvironmentService {
               const { risks } = await resolved.provider.inspectRelease(
                 {
                   path: environment.path,
-                  state
+                  state,
+                  ...(input.unattended !== undefined ? { unattended: input.unattended } : {})
                 },
                 ctx
               )
@@ -407,6 +412,9 @@ export class WorkspaceEnvironmentService {
               if (risks.length > 0 && !confirmed) {
                 throw new IpcError(WorkspaceEnvironmentErrorCode.RELEASE_RISKS, 'Releasing would lose work', { risks })
               }
+            }
+            if (input.unattended && (input.force || ctx.signal.aborted || !input.unattended.isCurrent())) {
+              throw new IpcError(WorkspaceEnvironmentErrorCode.RELEASE_RISKS, 'Unattended release cancelled')
             }
             // Plugin inspection can yield while the host receives new claims.
             if (
@@ -420,7 +428,8 @@ export class WorkspaceEnvironmentService {
                 path: environment.path,
                 state,
                 force: input.force,
-                options: input.options
+                options: input.options,
+                ...(input.unattended !== undefined ? { unattended: input.unattended } : {})
               },
               ctx
             )

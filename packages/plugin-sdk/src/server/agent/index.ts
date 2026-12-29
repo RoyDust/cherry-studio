@@ -9,6 +9,12 @@ import { defineProvider, type StandardSchemaV1 } from '../../shared'
 
 export type { WorkspaceEnvironmentProgress, WorkspaceEnvironmentReleaseRisk, WorkspaceEnvironmentReleaseOption }
 
+export interface UnattendedRelease {
+  readonly cutoffMs: number
+  /** Recheck after asynchronous inspections and immediately before dispatching a destructive command. */
+  readonly isCurrent: () => boolean
+}
+
 /**
  * Provisions an isolated execution environment from a user workspace (for
  * example an isolated copy) and owns releasing its directory. The host owns the
@@ -83,23 +89,28 @@ export interface AgentWorkspaceProvisioner<TOptions = unknown, TState = unknown>
     },
     ctx: CallContext
   ): Promise<void>
+  /** Opt in only if release protects ignored files, checks provider metadata and honors cancellation. */
+  readonly supportsUnattendedRelease?: true
   inspectRelease(
     input: {
       readonly path: string
       readonly state: TState
+
+      readonly unattended?: UnattendedRelease
     },
     ctx: CallContext
   ): Promise<{
     readonly risks: readonly WorkspaceEnvironmentReleaseRisk[]
     readonly options: readonly WorkspaceEnvironmentReleaseOption[]
   }>
-  /** Optional host-safe display metadata extracted by the provisioner from its validated state. */
+  /** Optional display metadata derived from validated state. */
   describeState?(state: TState): { readonly label?: string | null }
   /** `force` is true only after the user confirmed the reported risks. */
   release(
     input: {
       readonly path: string
       readonly state: TState
+      readonly unattended?: UnattendedRelease
       readonly force: boolean
       readonly options: Readonly<Record<string, boolean>>
     },

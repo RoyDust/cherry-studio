@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import * as z from 'zod'
 
-import { PluginError } from '@cherrystudio/plugin-sdk'
+import { PluginError, PluginErrorCode } from '@cherrystudio/plugin-sdk'
 import type { ServerPluginLogger } from '@cherrystudio/plugin-sdk/server'
 import type {
   AgentWorkspaceProvisioner,
@@ -402,6 +402,7 @@ export function createWorktreeProvisioner(deps: {
 
   return {
     id: gitWorktreeId,
+    supportsUnattendedRelease: true,
     labelKey: 'worktree.label',
     optionsSchema: OptionsSchema,
     stateSchema: StateSchema,
@@ -724,7 +725,7 @@ export function createWorktreeProvisioner(deps: {
       }
     },
 
-    async inspectRelease({ path: worktreePath, state }, { signal }) {
+    async inspectRelease({ path: worktreePath, state, unattended }, { signal }) {
       const risks: WorkspaceEnvironmentReleaseRisk[] = []
       let branchIsSafe = false
       const settings = await loadSettings()
@@ -734,6 +735,9 @@ export function createWorktreeProvisioner(deps: {
       try {
         const registeredAdmins = await findRegisteredWorktreeAdminDirs(state.commonDir, [worktreePath])
         isLocked = registeredAdmins.some((entry) => entry.isLocked)
+        if (unattended && !(await hasIdleRegistration(registeredAdmins, unattended.cutoffMs))) {
+          risks.push({ messageKey: 'worktree.risk.recent_activity' })
+        }
       } catch (error) {
         if (signal.aborted) throw error
         adminCheckFailed = true
@@ -746,15 +750,24 @@ export function createWorktreeProvisioner(deps: {
       } else if (pathState === 'directory') {
         const runWorktreeGit = (args: readonly string[]) => git.run(args, { cwd: worktreePath, signal })
         const runWorktreeGitSucceeds = (args: readonly string[]) => git.succeeds(args, { cwd: worktreePath, signal })
-        const [{ changed }, submodules, retainedBaseRef, headRef] = await Promise.all([
-          runWorktreeGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']).then(
-            parseStatus
-          ),
+        const statusArgs = [
+          'status',
+          '--porcelain=v1',
+          '-z',
+          '--untracked-files=all',
+          ...(unattended ? ['--ignored=matching'] : []),
+          '--ignore-submodules=none'
+        ]
+        const [{ changed, ignored }, submodules, retainedBaseRef, headRef] = await Promise.all([
+          runWorktreeGit(statusArgs).then(parseStatusCounts),
           inspectSubmodules(git, worktreePath, signal),
           resolveRetainedBranchOrRemoteRef(runWorktreeGit, runWorktreeGitSucceeds, state.baseRef, state.branch),
           currentHeadRef(git, worktreePath, signal)
         ])
         if (changed > 0) risks.push({ messageKey: 'worktree.risk.uncommitted', params: { count: changed } })
+        if (unattended && ignored > 0) {
+          risks.push({ messageKey: 'worktree.risk.ignored_files', params: { count: ignored } })
+        }
         if (submodules.count > 0) {
           risks.push({ messageKey: 'worktree.risk.submodules', params: { count: submodules.count } })
         } else if (submodules.inspectionFailed) {
@@ -815,15 +828,54 @@ export function createWorktreeProvisioner(deps: {
       return { risks, options }
     },
 
-    async release({ path: worktreePath, state, force, options }) {
+    async release({ path: worktreePath, state, force, options, unattended }, { signal }) {
       await assertInsideManagedRoot(worktreePath, state)
       const pathState = await inspectPathState(worktreePath)
       if (pathState === 'inaccessible') {
         throw new Error(`Worktree path is inaccessible; refusing to prune registration: ${worktreePath}`)
       }
       if (pathState === 'directory') {
-        await runInRepo(state, ['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath])
+        if (unattended) {
+          const status = parseStatusCounts(
+            await git.run(
+              [
+                'status',
+                '--porcelain=v1',
+                '-z',
+                '--untracked-files=all',
+                '--ignored=matching',
+                '--ignore-submodules=none'
+              ],
+              { cwd: worktreePath, signal }
+            )
+          )
+          if (status.changed > 0 || status.ignored > 0) {
+            throw new PluginError(
+              PluginErrorCode.CONFLICT,
+              'Refusing unattended removal of worktree with uncommitted or ignored files'
+            )
+          }
+          const repoTarget = await resolveRepoRunTarget(state, signal)
+          const registrations = await findRegisteredWorktreeAdminDirs(state.commonDir, [worktreePath])
+          if (
+            force ||
+            !repoTarget ||
+            !(await hasIdleRegistration(registrations, unattended.cutoffMs)) ||
+            signal.aborted ||
+            !unattended.isCurrent()
+          ) {
+            throw new PluginError(
+              PluginErrorCode.CONFLICT,
+              'Unattended release cancelled after rechecking Git activity'
+            )
+          }
+          await runInRepoTarget(state, repoTarget, ['worktree', 'remove', worktreePath], signal)
+        } else {
+          await runInRepo(state, ['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath])
+        }
       } else {
+        if (unattended)
+          throw new PluginError(PluginErrorCode.CONFLICT, 'Worktree disappeared during unattended release')
         await removeRegisteredWorktreeAdminDir(state.commonDir, worktreePath)
       }
       if (await isDirectory(worktreePath)) {
@@ -1415,6 +1467,21 @@ interface RegisteredWorktreeAdmin {
   readonly isLocked: boolean
 }
 
+// A linked checkout's index and branch history live outside its working directory.
+async function hasIdleRegistration(entries: readonly RegisteredWorktreeAdmin[], cutoffMs: number): Promise<boolean> {
+  if (entries.length !== 1 || entries[0].isLocked || !Number.isFinite(cutoffMs)) return false
+  for (const name of ['HEAD', 'index', path.join('logs', 'HEAD')]) {
+    try {
+      const meta = await lstat(path.join(entries[0].adminDir, name))
+      if (!meta.isFile() || meta.mtimeMs > cutoffMs) return false
+    } catch (error) {
+      if (name === path.join('logs', 'HEAD') && (error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      return false
+    }
+  }
+  return true
+}
+
 async function findRegisteredWorktreeAdminDirs(
   commonDir: string,
   candidatePaths: readonly string[]
@@ -1475,16 +1542,26 @@ async function removeRegisteredWorktreeAdminDir(
   }
 }
 
-/** Number of changed or untracked paths in `git status --porcelain=v1 -z` output. */
-export function parseStatus(stdout: string): { changed: number } {
+function parseStatusCounts(stdout: string): { changed: number; ignored: number } {
   const entries = stdout.split('\0').filter(Boolean)
   let changed = 0
+  let ignored = 0
   for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]
+    if (entry.startsWith('!! ')) {
+      ignored++
+      continue
+    }
     changed++
     // Renames and copies carry their original path as the next entry.
-    if (/^[RC]/.test(entries[index])) index++
+    if (/^[RC]/.test(entry)) index++
   }
-  return { changed }
+  return { changed, ignored }
+}
+
+/** Number of changed or untracked paths in `git status --porcelain=v1 -z` output. */
+export function parseStatus(stdout: string): { changed: number } {
+  return { changed: parseStatusCounts(stdout).changed }
 }
 
 function parseCheckedOutBranches(porcelain: string): Set<string> {

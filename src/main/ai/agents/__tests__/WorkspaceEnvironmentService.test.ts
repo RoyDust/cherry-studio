@@ -348,6 +348,19 @@ describe('WorkspaceEnvironmentService', () => {
     expect(await service.inspectRelease(envId, first.id)).toMatchObject({ inUse: true })
   })
 
+  it('refuses unattended inspection and removal for an older provisioner that ignores new options', async () => {
+    const session = await create()
+    const id = session.environmentId!
+    dbh.db.delete(agentSessionTable).where(eq(agentSessionTable.id, session.id)).run()
+    const unattended = { cutoffMs: Date.now(), isCurrent: () => true }
+    expect(await service.inspectRelease(id, undefined, { unattended })).toMatchObject({ available: false })
+    await expect(
+      service.release(id, { keepFiles: false, force: false, options: {}, unattended })
+    ).rejects.toMatchObject({ code: WorkspaceEnvironmentErrorCode.PROVISIONER_NOT_FOUND })
+    expect(provisioner.release).not.toHaveBeenCalled()
+    expect(await service.inspectRelease(id)).toMatchObject({ available: true })
+  })
+
   function setupDeletion() {
     MockApplicationUtils.setService('ChannelManager', { reconcileAgent: vi.fn() })
     MockApplicationUtils.setService('AiStreamManager', {
