@@ -671,6 +671,7 @@ async function runPrewarmAcpConnection(input: {
 
 export class AcpConnection extends LocalConnection {
   private gatewayLease?: AcpChatGateway
+  private skillOverlayLease?: { dispose(): Promise<void> }
   private authorizedGatewayModel?: string
   private browserLease?: LocalAgentBrowserLease
   private capabilityLeases?: LocalAgentCapabilityLeases
@@ -974,7 +975,7 @@ export class AcpConnection extends LocalConnection {
     const preset = acpPreset(this.config.presetId)
     const signature = preset?.chatConfigSignature?.(this.config, undefined, this.target.sessionModelOverride)
     const liveModelSignature = preset?.chatConfigSignature?.(this.config, true, this.target.sessionModelOverride)
-    const { launch, gateway, mode, contextWindow, skillMountFallback } = await prepareAcpChatLaunch(
+    const { launch, gateway, skillOverlayLease, mode, contextWindow, skillMountFallback } = await prepareAcpChatLaunch(
       workspaceLaunchConfig(this.config, cwd),
       this.sessionId,
       this.abort.signal,
@@ -985,10 +986,11 @@ export class AcpConnection extends LocalConnection {
     )
     const tLaunchResolved = performance.now()
     if (this.abort.signal.aborted) {
-      await gateway?.dispose()
+      await Promise.allSettled([gateway?.dispose(), skillOverlayLease?.dispose()])
       this.abort.signal.throwIfAborted()
     }
     this.gatewayLease = gateway
+    this.skillOverlayLease = skillOverlayLease
     this.authorizedGatewayModel =
       launch.nativeModel &&
       (gateway?.modelSwitch || (gateway && dshModelAddress(launch.nativeModel, DEEPSEEK_HARNESS_GATEWAY_ROUTE)))
@@ -1067,6 +1069,7 @@ export class AcpConnection extends LocalConnection {
       sharing !== undefined &&
       !this.headless &&
       !gateway &&
+      !skillOverlayLease &&
       !this.config.executableOverride &&
       !this.config.sourceModelId &&
       !preset?.acquireGateway &&
@@ -3699,6 +3702,11 @@ export class AcpConnection extends LocalConnection {
     super.finish(acpError(error, this.process.stderr), finishReason, publish)
     this.publishBackgroundTasks()
   }
+  private releaseSkillOverlay(): Promise<void> {
+    const lease = this.skillOverlayLease
+    this.skillOverlayLease = undefined
+    return lease ? lease.dispose().catch(() => {}) : Promise.resolve()
+  }
   protected override dispose() {
     this.clearSubagentState()
     void this.browserLease?.dispose().catch(() => {})
@@ -3707,6 +3715,7 @@ export class AcpConnection extends LocalConnection {
     this.capabilityLeases = undefined
     void this.gatewayLease?.dispose()
     this.gatewayLease = undefined
+    void this.releaseSkillOverlay()
     super.dispose()
   }
   protected async stop() {
@@ -3719,6 +3728,7 @@ export class AcpConnection extends LocalConnection {
       await this.waitForTurn()
     } finally {
       await this.session?.release()
+      await this.releaseSkillOverlay()
       this.terminals.clear()
       this.plans.clear()
       this.clearSubagentState()
