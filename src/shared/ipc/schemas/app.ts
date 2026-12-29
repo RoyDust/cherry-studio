@@ -56,6 +56,7 @@ const localStorageClonedRepoSchema = z.object({
   sizeBytes: z.number().int().nonnegative().nullable(),
   sizeCompleteness: localStorageCompletenessSchema,
   inUse: z.boolean(),
+  hasLocalWork: z.boolean(),
   hasActiveCloneLock: z.boolean()
 })
 const localStorageOverviewSchema = z.object({
@@ -120,6 +121,12 @@ const localStorageEnvironmentsSnapshotSchema = z.object({
   environmentRoots: z.array(z.string()),
   environments: z.array(localStorageManagedEnvironmentSchema),
   orphanDirectories: z.array(localStorageOrphanDirectorySchema)
+})
+const localStorageCleanSafeResultSchema = z.object({
+  skippedCount: z.number().int().nonnegative(),
+  releasedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  freedBytes: z.number().int().nonnegative()
 })
 
 export const appRequestSchemas = {
@@ -192,6 +199,11 @@ export const appRequestSchemas = {
     input: z.void(),
     output: localStorageEnvironmentsSnapshotSchema
   }),
+  'app.local_storage.clean_safe_environments': defineRoute({
+    input: z.strictObject({ environmentIds: z.array(z.string().min(1).max(200)).min(1) }),
+    output: localStorageCleanSafeResultSchema
+  }),
+
   'app.relaunch': defineRoute({ input: z.void(), output: z.void() }),
   // `resolve` expands a leading `~` to the home directory before resolving to an absolute path.
   'app.path.resolve': defineRoute({ input: z.string(), output: z.string() }),

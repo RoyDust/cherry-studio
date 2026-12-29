@@ -9,7 +9,7 @@ import { isWin } from '@main/core/platform'
 import { cacheCleanupService } from '@main/services/cacheCleanup'
 import { requestDataReset } from '@main/services/dataReset'
 import { desktopRegionService } from '@main/services/DesktopRegionService'
-import { localStorageService } from '@main/services/localStorage'
+import { localStorageService, workspaceEnvironmentCleanupService } from '@main/services/localStorage'
 import { regionService } from '@main/services/RegionService'
 import { inspectUserDataRelocationTarget, requestUserDataRelocation } from '@main/services/userDataRelocation'
 import { isSameOrInside } from '@main/utils/file'
@@ -57,6 +57,9 @@ export const appHandlers: IpcHandlersFor<typeof appRequestSchemas> = {
   'app.local_storage.inspect_overview': async () => localStorageService.inspectOverview(),
   'app.local_storage.list_repos': async () => localStorageService.listRepos(),
   'app.local_storage.list_environments': async () => localStorageService.listEnvironments(),
+  'app.local_storage.clean_safe_environments': async ({ environmentIds }) =>
+    workspaceEnvironmentCleanupService.cleanSafeEnvironments(environmentIds),
+
   'app.relaunch': async () => application.relaunch(),
   'app.path.resolve': async (filePath) => path.resolve(untildify(filePath)),
   'app.path.is_inside': async ({ childPath, parentPath }) => isSameOrInside(childPath, parentPath),

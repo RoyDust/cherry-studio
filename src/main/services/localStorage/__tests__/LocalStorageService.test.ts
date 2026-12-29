@@ -102,6 +102,8 @@ vi.mock('@main/ai/agents/WorkspaceEnvironmentService', () => ({
   }
 }))
 
+import { WorkspaceEnvironmentCleanupService } from '../WorkspaceEnvironmentCleanupService'
+const cleanup = new WorkspaceEnvironmentCleanupService()
 import { LocalStorageService } from '../LocalStorageService'
 
 async function writeSizedFile(filePath: string, size: number) {
@@ -383,6 +385,50 @@ describe('LocalStorageService', () => {
     const byKey = Object.fromEntries(overview.categories.map((c) => [c.key, c.bytes]))
     expect(byKey.worktrees).toBe(200)
     expect(byKey.app_data).toBe(500)
+  })
+
+  it('cleanSafeEnvironments releases only existing unreferenced risk-free environments', async () => {
+    const safePath = path.join(worktreesRoot, 'b', 'safe')
+    const riskyPath = path.join(worktreesRoot, 'b', 'risky')
+    const missingPath = path.join(worktreesRoot, 'b', 'missing')
+    await writeSizedFile(path.join(safePath, 'f.bin'), 120)
+    await writeSizedFile(path.join(riskyPath, 'f.bin'), 200)
+
+    listUnreferencedMock.mockReturnValue([
+      { id: 'env-safe', path: safePath },
+      { id: 'env-risky', path: riskyPath },
+      { id: 'env-missing', path: missingPath },
+      { id: 'not-confirmed', path: safePath }
+    ])
+    inspectReleaseMock.mockImplementation((id: string) => {
+      if (id === 'env-risky') {
+        return Promise.resolve({
+          available: true,
+          inUse: false,
+          pluginId: 'test.storage',
+          risks: [{ messageKey: 'worktree.risk.unpushed', params: { count: 1 } }],
+          options: []
+        })
+      }
+      return Promise.resolve({
+        available: true,
+        inUse: false,
+        pluginId: 'test.storage',
+        risks: [],
+        options: [{ id: 'deleteBranch', labelKey: 'worktree.release.delete_branch', defaultChecked: true }]
+      })
+    })
+
+    const selection = ['env-safe', 'env-risky', 'env-missing', 'now-in-use']
+    const result = await cleanup.cleanSafeEnvironments(selection)
+    expect(listUnreferencedMock).toHaveBeenCalledWith(selection)
+    expect(result).toEqual({ releasedCount: 1, skippedCount: 3, failedCount: 0, freedBytes: 120 })
+    expect(releaseMock).toHaveBeenCalledTimes(1)
+    expect(releaseMock).toHaveBeenCalledWith('env-safe', {
+      keepFiles: false,
+      force: false,
+      options: { deleteBranch: true }
+    })
   })
 
   it('excludes canonical worktree paths when app.userdata.data is symlink-aliased and forwards exclusions to cache inspection', async () => {

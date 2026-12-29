@@ -11,7 +11,10 @@ const {
   cacheCleanupRunMock,
   inspectTargetMock,
   requestDataResetMock,
-  requestRelocationMock
+  requestRelocationMock,
+  localStorageInspectOverviewMock,
+  localStorageListEnvironmentsMock,
+  localStorageCleanSafeMock
 } = vi.hoisted(() => ({
   appGetMock: vi.fn(),
   appGetPathMock: vi.fn(),
@@ -20,7 +23,10 @@ const {
   cacheCleanupRunMock: vi.fn(),
   inspectTargetMock: vi.fn(),
   requestDataResetMock: vi.fn(),
-  requestRelocationMock: vi.fn()
+  requestRelocationMock: vi.fn(),
+  localStorageInspectOverviewMock: vi.fn(),
+  localStorageListEnvironmentsMock: vi.fn(),
+  localStorageCleanSafeMock: vi.fn()
 }))
 
 vi.mock('@application', () => ({
@@ -39,6 +45,13 @@ vi.mock('@main/services/userDataRelocation', () => ({
 }))
 vi.mock('@main/services/cacheCleanup', () => ({
   cacheCleanupService: { inspect: cacheCleanupInspectMock, run: cacheCleanupRunMock }
+}))
+vi.mock('@main/services/localStorage', () => ({
+  localStorageService: {
+    inspectOverview: localStorageInspectOverviewMock,
+    listEnvironments: localStorageListEnvironmentsMock
+  },
+  workspaceEnvironmentCleanupService: { cleanSafeEnvironments: localStorageCleanSafeMock }
 }))
 vi.mock('electron', () => ({
   app: { getVersion: () => '1.0.0', isPackaged: true },
@@ -172,5 +185,22 @@ describe('appHandlers', () => {
     requestDataResetMock.mockRejectedValueOnce(new Error('EACCES: permission denied'))
 
     await expect(appHandlers['app.data_reset.request'](undefined, ctx)).rejects.toThrow('EACCES')
+  })
+
+  it('delegates local storage routes to localStorageService', async () => {
+    const overview = { totalBytes: 0 }
+    localStorageInspectOverviewMock.mockResolvedValueOnce(overview)
+    await expect(appHandlers['app.local_storage.inspect_overview'](undefined, ctx)).resolves.toBe(overview)
+
+    const snapshot = { environmentRoots: ['/wt'], environments: [], orphanDirectories: [] }
+    localStorageListEnvironmentsMock.mockResolvedValueOnce(snapshot)
+    await expect(appHandlers['app.local_storage.list_environments'](undefined, ctx)).resolves.toBe(snapshot)
+
+    const cleanResult = { skippedCount: 0, releasedCount: 1, failedCount: 0, freedBytes: 128 }
+    localStorageCleanSafeMock.mockResolvedValueOnce(cleanResult)
+    await expect(
+      appHandlers['app.local_storage.clean_safe_environments']({ environmentIds: ['id'] }, ctx)
+    ).resolves.toBe(cleanResult)
+    expect(localStorageCleanSafeMock).toHaveBeenCalledWith(['id'])
   })
 })
