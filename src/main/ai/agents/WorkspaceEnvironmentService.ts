@@ -632,6 +632,24 @@ export class WorkspaceEnvironmentService {
     return agentSessionService.getById(targetSessionId)
   }
 
+  /** Obtains an optional display label from the owning provisioner without exposing opaque state to the host. */
+  async describeEnvironmentLabel(
+    environmentId: string,
+    pluginId: string,
+    provisionerId: string
+  ): Promise<string | null> {
+    const resolved = this.findProvisioner(pluginId, provisionerId)
+    if (!resolved?.provider.describeState) return null
+    const state = await this.readState(environmentId, resolved)
+    if (!state.ok) return null
+    try {
+      const label = resolved.provider.describeState(state.value)?.label
+      return typeof label === 'string' && label.trim() ? label.trim() : null
+    } catch {
+      return null
+    }
+  }
+
   private findProvisioner(pluginId: string, provisionerId: string): ResolvedProvisioner | undefined {
     const provider = application
       .get('PluginRegistryService')

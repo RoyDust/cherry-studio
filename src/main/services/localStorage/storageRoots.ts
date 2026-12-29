@@ -5,6 +5,7 @@ import {
   agentWorkspaceStorageProviderToken,
   agentRepositoryStorageProviderToken
 } from '@cherrystudio/plugin-sdk/server/agent'
+import { containsResolvedPath, resolvePathVariantsSafe } from '@data/services/AgentWorkspaceEnvironmentService'
 import { loggerService } from '@logger'
 
 const logger = loggerService.withContext('StorageRoots')
@@ -61,4 +62,23 @@ export async function resolveStorageRoots() {
     activeRoots: workspaces.length ? distinct(workspaces.map((x) => x.active)) : defaultWorktreesRoots,
     repositoryRoots: repos.length ? distinct(repos.map((x) => x.root)) : reposRoots
   }
+}
+
+type StorageRoots = Awaited<ReturnType<typeof resolveStorageRoots>>
+
+/** The directory must belong to exactly one live provider across both domains. */
+export function storageOwner(roots: StorageRoots, targetPath: string) {
+  if (!roots.complete || !path.isAbsolute(targetPath)) return
+  const target = resolvePathVariantsSafe(targetPath)
+  if (!target.canonical) return
+  const entries = [...roots.workspaces, ...roots.repos]
+  const owners = entries.filter((entry) => {
+    const root = resolvePathVariantsSafe(entry.root)
+    return root.canonical && containsResolvedPath(root, target) && !containsResolvedPath(target, root)
+  })
+  if (owners.length !== 1) return
+  const [owner] = owners
+  if (entries.some((entry) => entry !== owner && containsResolvedPath(target, resolvePathVariantsSafe(entry.root))))
+    return
+  return owner
 }

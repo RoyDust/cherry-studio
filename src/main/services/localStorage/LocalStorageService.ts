@@ -3,19 +3,42 @@ import path from 'node:path'
 import { application } from '@application'
 import {
   agentWorkspaceEnvironmentService,
+  type AgentWorkspaceEnvironmentDetail,
   containsResolvedPath,
   resolvePathVariantsSafe
 } from '@data/services/AgentWorkspaceEnvironmentService'
+import { agentWorkspaceService } from '@data/services/AgentWorkspaceService'
 import { loggerService } from '@logger'
+import { workspaceEnvironmentService } from '@main/ai/agents/WorkspaceEnvironmentService'
 import { cacheCleanupService, measurePaths } from '@main/services/cacheCleanup'
 import type {
   LocalStorageCategoryUsage,
   LocalStorageCompleteness,
+  LocalStorageEnvironmentsSnapshot,
+  LocalStorageEnvironmentStatus,
+  LocalStorageManagedEnvironment,
+  LocalStorageOrphanDirectory,
   LocalStorageOverview
 } from '@shared/types/localStorage'
+import { Semaphore } from '@shared/utils/async'
 
-import { resolveStorageRoots } from './storageRoots'
+import { inspectEnvironmentPathStatus } from './environmentActivity'
+import { resolveStorageRoots, storageOwner } from './storageRoots'
+
 const logger = loggerService.withContext('LocalStorageService')
+
+type ResolvedPathVariants = ReturnType<typeof resolvePathVariantsSafe>
+const ENV_INSPECT_CONCURRENCY = 4
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const semaphore = new Semaphore(limit)
+  return Promise.all(items.map((item) => semaphore.runExclusive(() => worker(item))))
+}
+
 function toCategoryUsage(
   key: LocalStorageCategoryUsage['key'],
   bytes: number,
@@ -43,22 +66,21 @@ export class LocalStorageService {
     const homePath = application.getPath('sys.home')
     const ovmsDir = application.getPath('feature.ovms')
     const ovmsModelsDir = application.getPath('feature.ovms.models')
-
     const { defaultWorktreesRoots, activeRoots, reposRoots, repositoryRoots } = await resolveStorageRoots()
-    const activeEnvs = agentWorkspaceEnvironmentService.listActivePaths().map((path) => ({ path }))
+    const activePaths = agentWorkspaceEnvironmentService.listActivePaths()
     const defaultWorktreesRootVariantsList = defaultWorktreesRoots.map((root) => resolvePathVariantsSafe(root))
 
     const worktreeTargets = defaultWorktreesRoots.map((root, index) => ({
       item: `worktrees_root:${index}`,
       path: root
     }))
-    for (const env of activeEnvs) {
-      const envVariants = resolvePathVariantsSafe(env.path)
+    for (const envPath of activePaths) {
+      const envVariants = resolvePathVariantsSafe(envPath)
       const insideAnyDefaultRoot =
         envVariants.canonical &&
         defaultWorktreesRootVariantsList.some((rootVariants) => containsResolvedPath(rootVariants, envVariants))
       if (!insideAnyDefaultRoot) {
-        worktreeTargets.push({ item: `worktree:${env.path}`, path: env.path })
+        worktreeTargets.push({ item: `worktree:${envPath}`, path: envPath })
       }
     }
 
@@ -161,6 +183,133 @@ export class LocalStorageService {
         homePath
       },
       cacheGroups: cacheInspection.results
+    }
+  }
+
+  async listEnvironments(): Promise<LocalStorageEnvironmentsSnapshot> {
+    const roots = await resolveStorageRoots()
+    const details = agentWorkspaceEnvironmentService.listAllActiveWithDetails()
+    const workspaces = agentWorkspaceService.listStorageClaims()
+    const workspaceVariants = workspaces.map((ws) => resolvePathVariantsSafe(ws.path))
+
+    const environments = await mapWithConcurrency(details, ENV_INSPECT_CONCURRENCY, (env) =>
+      this.inspectSingleEnvironment(env, workspaceVariants)
+    )
+
+    const excludedPaths = [...details.map((env) => env.path), ...workspaces.map((ws) => ws.path)]
+    const registry = application.get('PluginRegistryService')
+    const storageService = application.get('AgentWorkspaceStorageService')
+
+    const orphanBatches = await Promise.all(
+      roots.workspaces.map((entry) =>
+        registry
+          .runPluginOperation(entry.pluginId, (ctx) => entry.provider.scanOrphanDirectories({ excludedPaths }, ctx))
+          .then((orphanPaths) =>
+            orphanPaths
+              .filter((p) => storageOwner(roots, p) === entry)
+              .map((orphanPath) => ({ pluginId: entry.pluginId, providerId: entry.provider.id, orphanPath }))
+          )
+          .catch((error: unknown) => {
+            logger.warn('Failed to scan orphan directories via plugin provider', {
+              pluginId: entry.pluginId,
+              error
+            })
+            return []
+          })
+      )
+    )
+    const orphanEntries = orphanBatches
+      .flat()
+      .filter(({ orphanPath }) => !storageService.hasOverlappingReservation(orphanPath))
+      .sort((a, b) => a.orphanPath.localeCompare(b.orphanPath))
+    const orphanDirectories: LocalStorageOrphanDirectory[] = await mapWithConcurrency(
+      orphanEntries,
+      ENV_INSPECT_CONCURRENCY,
+      async ({ orphanPath, pluginId, providerId }) => {
+        const measure = await measurePaths([{ item: `orphan:${orphanPath}`, path: orphanPath }])
+        const sizeCompleteness: LocalStorageCompleteness = measure.issues.length > 0 ? 'partial' : 'complete'
+        return {
+          pluginId,
+          providerId,
+          name: path.basename(orphanPath),
+          path: orphanPath,
+          sizeBytes: sizeCompleteness === 'partial' && measure.bytes === 0 ? null : measure.bytes,
+          sizeCompleteness
+        }
+      }
+    )
+
+    return {
+      environmentRoots: roots.activeRoots,
+      environments,
+      orphanDirectories
+    }
+  }
+
+  private async inspectSingleEnvironment(
+    env: AgentWorkspaceEnvironmentDetail,
+    workspaceVariants: readonly ResolvedPathVariants[]
+  ): Promise<LocalStorageManagedEnvironment> {
+    const pathStatus = await inspectEnvironmentPathStatus(env.path)
+    let sizeBytes: number | null = pathStatus === 'missing' ? 0 : null
+    let sizeCompleteness: LocalStorageCompleteness = pathStatus === 'inaccessible' ? 'partial' : 'complete'
+
+    if (pathStatus === 'exists') {
+      const measure = await measurePaths([{ item: env.id, path: env.path }])
+      sizeCompleteness = measure.issues.length > 0 ? 'partial' : 'complete'
+      sizeBytes = sizeCompleteness === 'partial' && measure.bytes === 0 ? null : measure.bytes
+    }
+
+    const label = await workspaceEnvironmentService
+      .describeEnvironmentLabel(env.id, env.pluginId, env.provisionerId)
+      .catch(() => null)
+
+    let claimedByWorkspace = false
+    if (pathStatus !== 'inaccessible' && workspaceVariants.length > 0) {
+      const envVariants = resolvePathVariantsSafe(env.path)
+      claimedByWorkspace =
+        !envVariants.canonical || workspaceVariants.some((ws) => containsResolvedPath(envVariants, ws))
+    }
+    const inUse =
+      env.boundSessions.length > 0 || claimedByWorkspace || agentWorkspaceEnvironmentService.isReleasing(env.id)
+
+    let releaseAvailable = false
+    let risks: LocalStorageManagedEnvironment['risks'] = []
+
+    if (!inUse && pathStatus === 'exists') {
+      try {
+        const inspection = await workspaceEnvironmentService.inspectRelease(env.id)
+        releaseAvailable = inspection.available
+        risks = inspection.risks
+      } catch (error) {
+        logger.warn(`Failed to inspect release status for environment ${env.id}`, { error })
+        releaseAvailable = false
+      }
+    }
+
+    let status: LocalStorageEnvironmentStatus
+    if (inUse) status = 'in_use'
+    else if (pathStatus === 'missing') status = 'missing'
+    else if (pathStatus === 'inaccessible') status = 'inaccessible'
+    else if (!releaseAvailable) status = 'unavailable'
+    else if (risks.length > 0) status = 'risky'
+    else status = 'safe'
+
+    return {
+      id: env.id,
+      name: env.name,
+      label,
+      path: env.path,
+      pluginId: env.pluginId,
+      workspaceName: env.workspaceName,
+      workspacePath: env.workspacePath,
+      pathStatus,
+      sizeBytes,
+      sizeCompleteness,
+      claimedByWorkspace,
+      boundSessions: env.boundSessions,
+      status,
+      risks
     }
   }
 }
