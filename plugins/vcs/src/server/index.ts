@@ -3,6 +3,7 @@ import path from 'node:path'
 import { type CallContext, defineServerPlugin, implement } from '@cherrystudio/plugin-sdk/server'
 import {
   agentContextProviderHook,
+  agentRepositoryStorageProviderToken,
   agentWorkspaceProvisionerToken,
   agentWorkspaceStorageProviderToken,
   agentTurnAfterHook,
@@ -23,6 +24,7 @@ import {
   writeWorkspaceDefaultMode
 } from './projectSettings'
 import { switchBranch } from './refs'
+import { createRepositoryStorageProvider } from './repositoryStorageProvider'
 import { vcsRpcContract } from './rpcContract'
 import { readVcsSettings, resolveWorktreesRoot } from './settings'
 import { surfaces } from './surfaces'
@@ -85,6 +87,10 @@ export default defineServerPlugin({
     ctx.registerProvider(
       agentWorkspaceStorageProviderToken,
       createWorkspaceStorageProvider({ defaultWorktreesRoot, getSettings, logger: ctx.logger })
+    )
+    ctx.registerProvider(
+      agentRepositoryStorageProviderToken,
+      createRepositoryStorageProvider({ git, reposRoot, activeCloneDirs, logger: ctx.logger })
     )
     ctx.hooks.tap(agentContextProviderHook, createGitContextProvider(git, { getSettings }))
 
