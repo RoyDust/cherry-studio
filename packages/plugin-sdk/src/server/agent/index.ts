@@ -58,6 +58,12 @@ export interface AgentWorkspaceProvisioner<TOptions = unknown, TState = unknown>
          */
         prepareDirectory(path: string, state: TState): Promise<{ checkpoint(state: TState): Promise<void> }>
       }
+      /**
+       * Optional host reservation hook for ordinary (non-fork) provisioning.
+       * Call before creating the destination directory so concurrent cleanup
+       * cannot delete it before the database row is published or rolled back.
+       */
+      readonly reserveDirectory?: (path: string) => void
       readonly onProgress: (progress: WorkspaceEnvironmentProgress) => void
     },
     ctx: CallContext

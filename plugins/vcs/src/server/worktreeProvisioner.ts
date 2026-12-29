@@ -446,7 +446,7 @@ export function createWorktreeProvisioner(deps: {
       }
     },
 
-    async provision({ workspaceId, parentPath, options, source, onProgress }, { signal }) {
+    async provision({ workspaceId, parentPath, options, source, reserveDirectory, onProgress }, { signal }) {
       onProgress({ stageKey: 'worktree.progress.preparing' })
       const repo = await readRepo(git, parentPath, signal)
       if (!repo) throw new Error(`Not a Git repository: ${parentPath}`)
@@ -602,9 +602,15 @@ export function createWorktreeProvisioner(deps: {
         }
         try {
           await assertSafeProvisionDestination()
-          await mkdir(bucketDir, { recursive: true })
+          let journal: { checkpoint(state: WorktreeState): Promise<void> } | undefined
+          if (source) {
+            journal = await source.prepareDirectory(worktreePath, state)
+            await mkdir(bucketDir, { recursive: true })
+          } else {
+            reserveDirectory?.(worktreePath)
+            await mkdir(bucketDir, { recursive: true })
+          }
           await assertSafeProvisionDestination()
-          const journal = await source?.prepareDirectory(worktreePath, state)
           if (created) {
             // Zero old-oid fails atomically if another process creates `branch` first.
             await git.run(['update-ref', `refs/heads/${branch}`, baseCommitOid, '0'.repeat(baseCommitOid.length)], {
