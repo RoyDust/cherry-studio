@@ -348,26 +348,60 @@ describe('WorkspaceEnvironmentService', () => {
     expect(await service.inspectRelease(envId, first.id)).toMatchObject({ inUse: true })
   })
 
-  // Catches bulk purge auto-releasing risky environments or missing risk-free unreferenced ones.
-  it('releases only unreferenced environments whose provisioner reports no risks', async () => {
-    const clean = await create({ operationId: 'op-clean', options: { label: 'clean' } })
-    const risky = await create({ operationId: 'op-risky', options: { label: 'risky' } })
-    const cleanEnvId = clean.environmentId!
-    const riskyEnvId = risky.environmentId!
+  function setupDeletion() {
+    MockApplicationUtils.setService('ChannelManager', { reconcileAgent: vi.fn() })
+    MockApplicationUtils.setService('AiStreamManager', {
+      pauseRuntimeTurn: vi.fn(),
+      withDispatchLock: (_id: string, operation: () => Promise<unknown>) => operation(),
+      abortAndDrain: vi.fn(async () => {}),
+      hasUnsettledTopicWork: () => false
+    })
+    MockApplicationUtils.setService('AgentSessionDeliveryService', {
+      pause: () => ({ dispose: vi.fn() }),
+      drainSessionQueues: vi.fn(async () => {}),
+      kick: vi.fn()
+    })
+    MockApplicationUtils.setService('AgentSessionRuntimeService', {
+      cancelSessionForks: vi.fn(async () => {}),
+      closeSession: vi.fn(async () => {}),
+      closeSessionForArchive: vi.fn(async () => {}),
+      recoverSessionForks: vi.fn(async () => {}),
+      getSessionBusyState: vi.fn(() => ({ busy: false })),
+      isSessionBusyForArchive: vi.fn(() => false)
+    })
+  }
+  it.each(['purge', 'expired', 'agent'] as const)('preserves detached environments after %s deletion', async (mode) => {
+    setupDeletion()
 
-    dbh.db.delete(agentSessionTable).where(eq(agentSessionTable.id, clean.id)).run()
-    dbh.db.delete(agentSessionTable).where(eq(agentSessionTable.id, risky.id)).run()
-
-    vi.mocked(provisioner.inspectRelease).mockImplementation(async ({ path }) => ({
-      risks: path.endsWith('-risky') ? [{ messageKey: 'dirty' }] : [],
-      options: [{ id: 'keep', labelKey: 'k', defaultChecked: true }]
-    }))
-
-    await service.releaseUnreferenced()
-
-    const byId = new Map(envRows().map((row) => [row.id, row]))
-    expect(byId.get(cleanEnvId)?.releasedAt).not.toBeNull()
-    expect(byId.get(riskyEnvId)?.releasedAt).toBeNull()
+    const session = await create({ operationId: 'op-' + mode, options: { label: mode } })
+    const envId = session.environmentId!
+    const before = Date.now()
+    dbh.db
+      .update(agentWorkspaceEnvironmentTable)
+      .set({ updatedAt: 1 })
+      .where(eq(agentWorkspaceEnvironmentTable.id, envId))
+      .run()
+    const lifecycle = new AgentLifecycleService()
+    await lifecycle._doInit()
+    try {
+      if (mode === 'agent') await lifecycle.deleteActiveAgentPermanently('agent-1', true)
+      else {
+        dbh.db
+          .update(agentSessionTable)
+          .set({ deletedAt: Date.now() - 10000 })
+          .where(eq(agentSessionTable.id, session.id))
+          .run()
+        if (mode === 'expired') await lifecycle.purgeExpiredSessions(Date.now(), 10)
+        else await lifecycle.purgeSessions([session.id])
+      }
+      expect(provisioner.inspectRelease).not.toHaveBeenCalled()
+      expect(dbh.db.select().from(agentSessionTable).where(eq(agentSessionTable.id, session.id)).get()).toBeUndefined()
+      expect(envRows().find((row) => row.id === envId)?.releasedAt).toBeNull()
+      expect(provisioner.release).not.toHaveBeenCalled()
+      expect(envRows().find((row) => row.id === envId)?.updatedAt).toBeGreaterThanOrEqual(before)
+    } finally {
+      await lifecycle._doStop()
+    }
   })
 
   // Catches listing released environments or environments belonging to a different workspace.
@@ -492,8 +526,8 @@ describe('WorkspaceEnvironmentService', () => {
     expect(provisionerState(envId)).toBeUndefined()
   })
 
-  // Catches releaseUnreferenced or explicit release deleting a directory also claimed by an ordinary workspace.
-  it('protects directories claimed by an ordinary agent_workspace from sweep and non-keepFiles release', async () => {
+  // Catches explicit release deleting a directory also claimed by an ordinary workspace.
+  it('protects directories claimed by an ordinary agent_workspace from non-keepFiles release', async () => {
     const sharedDir = mkdtempSync(path.join(tmpdir(), 'cherry-shared-env-ws-'))
     try {
       // Register ordinary workspace first at the same directory (matching symlink/canonical paths too).
@@ -509,10 +543,6 @@ describe('WorkspaceEnvironmentService', () => {
 
       expect(agentWorkspaceEnvironmentService.listUnreferenced()).toEqual([])
       expect(await service.inspectRelease(envId)).toMatchObject({ available: true, inUse: true })
-
-      await service.releaseUnreferenced()
-      expect(provisioner.release).not.toHaveBeenCalled()
-      expect(envRows().find((row) => row.id === envId)?.releasedAt).toBeNull()
 
       await expect(service.release(envId, { keepFiles: false, force: true, options: {} })).rejects.toMatchObject({
         code: WorkspaceEnvironmentErrorCode.IN_USE
@@ -575,8 +605,8 @@ describe('WorkspaceEnvironmentService', () => {
     expect(agentWorkspaceStorageService.registerWorkspace(envPath).path).toBe(envPath)
   })
 
-  // Catches releaseUnreferenced or explicit release deleting an environment that contains a nested ordinary workspace.
-  it('protects environments containing a nested ordinary agent_workspace from sweep and non-keepFiles release', async () => {
+  // Catches explicit release deleting an environment that contains a nested ordinary workspace.
+  it('protects environments containing a nested ordinary agent_workspace from non-keepFiles release', async () => {
     const envRoot = mkdtempSync(path.join(tmpdir(), 'cherry-nested-env-ws-'))
     const nestedWorkspaceDir = path.join(envRoot, 'packages', 'app')
     mkdirSync(nestedWorkspaceDir, { recursive: true })
@@ -593,10 +623,6 @@ describe('WorkspaceEnvironmentService', () => {
 
       expect(agentWorkspaceEnvironmentService.listUnreferenced()).toEqual([])
       expect(await service.inspectRelease(envId)).toMatchObject({ available: true, inUse: true })
-
-      await service.releaseUnreferenced()
-      expect(provisioner.release).not.toHaveBeenCalled()
-      expect(envRows().find((row) => row.id === envId)?.releasedAt).toBeNull()
 
       await expect(service.release(envId, { keepFiles: false, force: true, options: {} })).rejects.toMatchObject({
         code: WorkspaceEnvironmentErrorCode.IN_USE
@@ -673,31 +699,12 @@ describe('WorkspaceEnvironmentService', () => {
     expect(provisioner.release).toHaveBeenCalledTimes(1)
   })
 
-  // Catches parent workspace deletion leaving clean environments orphaned on disk instead of sweeping risk-free entries.
-  it('sweeps clean unreferenced environments after deleting their parent workspace while preserving risky ones', async () => {
-    MockApplicationUtils.setService('AiStreamManager', {
-      withDispatchLock: (_id: string, operation: () => Promise<unknown>) => operation(),
-      abortAndDrain: vi.fn(async () => {}),
-      hasUnsettledTopicWork: () => false
-    })
-    MockApplicationUtils.setService('AgentSessionDeliveryService', {
-      drainSessionQueues: vi.fn(async () => {}),
-      kick: vi.fn()
-    })
-    MockApplicationUtils.setService('AgentSessionRuntimeService', {
-      cancelSessionForks: vi.fn(async () => {}),
-      closeSession: vi.fn(async () => {}),
-      closeSessionForArchive: vi.fn(async () => {}),
-      recoverSessionForks: vi.fn(async () => {}),
-      getSessionBusyState: vi.fn(() => ({ busy: false })),
-      isSessionBusyForArchive: vi.fn(() => false)
-    })
-
+  it('detaches the workspace and preserves both clean and risky environments', async () => {
+    setupDeletion()
     const cleanSession = await create({ operationId: 'op-ws-del-clean', options: { label: 'clean' } })
     const riskySession = await create({ operationId: 'op-ws-del-risky', options: { label: 'risky' } })
     const cleanEnvId = cleanSession.environmentId!
     const riskyEnvId = riskySession.environmentId!
-    const cleanPath = cleanSession.environment!.path
     const riskyPath = riskySession.environment!.path
 
     vi.mocked(provisioner.inspectRelease).mockImplementation(async ({ path: envPath }) => ({
@@ -705,19 +712,16 @@ describe('WorkspaceEnvironmentService', () => {
       options: []
     }))
 
-    const sweepSpy = vi.spyOn(workspaceEnvironmentService, 'releaseUnreferenced')
     const lifecycle = new AgentLifecycleService()
     await lifecycle._doInit()
     try {
       await lifecycle.deleteWorkspace(workspaceId)
-      expect(sweepSpy).toHaveBeenCalledTimes(1)
-      await sweepSpy.mock.results[0]?.value
-
-      expect(provisioner.release).toHaveBeenCalledTimes(1)
-      expect(provisioner.release).toHaveBeenCalledWith(expect.objectContaining({ path: cleanPath }), expect.anything())
+      expect(provisioner.inspectRelease).not.toHaveBeenCalled()
+      expect(provisioner.release).not.toHaveBeenCalled()
       const cleanRow = envRows().find((row) => row.id === cleanEnvId)
       const riskyRow = envRows().find((row) => row.id === riskyEnvId)
-      expect(cleanRow?.releasedAt).not.toBeNull()
+      expect(cleanRow?.releasedAt).toBeNull()
+      expect(cleanRow?.workspaceId).toBeNull()
       expect(riskyRow?.releasedAt).toBeNull()
       expect(riskyRow?.workspaceId).toBeNull()
     } finally {
@@ -725,26 +729,8 @@ describe('WorkspaceEnvironmentService', () => {
     }
   })
 
-  // Catches an unrelated workspace deletion's sweep prematurely removing another workspace's environment before its Keep Files choice arrives.
-  it('scopes workspace-deletion sweeps so an unrelated workspace deletion cannot drop another session Keep Files choice', async () => {
-    MockApplicationUtils.setService('AiStreamManager', {
-      withDispatchLock: (_id: string, operation: () => Promise<unknown>) => operation(),
-      abortAndDrain: vi.fn(async () => {}),
-      hasUnsettledTopicWork: () => false
-    })
-    MockApplicationUtils.setService('AgentSessionDeliveryService', {
-      drainSessionQueues: vi.fn(async () => {}),
-      kick: vi.fn()
-    })
-    MockApplicationUtils.setService('AgentSessionRuntimeService', {
-      cancelSessionForks: vi.fn(async () => {}),
-      closeSession: vi.fn(async () => {}),
-      closeSessionForArchive: vi.fn(async () => {}),
-      recoverSessionForks: vi.fn(async () => {}),
-      getSessionBusyState: vi.fn(() => ({ busy: false })),
-      isSessionBusyForArchive: vi.fn(() => false)
-    })
-
+  it('keeps explicit Keep Files available after an unrelated workspace deletion', async () => {
+    setupDeletion()
     const otherWorkspaceId = dbh.db.transaction((tx) =>
       agentWorkspaceService.findOrCreateByPathTx(tx, '/tmp/env-other')
     ).id
@@ -756,37 +742,28 @@ describe('WorkspaceEnvironmentService', () => {
     })
     const keepEnvId = keepSession.environmentId!
     const otherEnvId = otherSession.environmentId!
-    const otherEnvPath = otherSession.environment!.path
 
     // Simulate permanent session deletion completing before the dialog sends release({ keepFiles: true }).
     dbh.db.delete(agentSessionTable).where(eq(agentSessionTable.id, keepSession.id)).run()
 
-    const sweepSpy = vi.spyOn(workspaceEnvironmentService, 'releaseUnreferenced')
     const lifecycle = new AgentLifecycleService()
     await lifecycle._doInit()
     try {
       await lifecycle.deleteWorkspace(otherWorkspaceId)
-      expect(sweepSpy).toHaveBeenCalledTimes(1)
-      await sweepSpy.mock.results[0]?.value
-
-      expect(provisioner.release).toHaveBeenCalledTimes(1)
-      expect(provisioner.release).toHaveBeenCalledWith(
-        expect.objectContaining({ path: otherEnvPath }),
-        expect.anything()
-      )
-      expect(envRows().find((row) => row.id === otherEnvId)?.releasedAt).not.toBeNull()
+      expect(provisioner.release).not.toHaveBeenCalled()
+      expect(envRows().find((row) => row.id === otherEnvId)?.releasedAt).toBeNull()
       expect(envRows().find((row) => row.id === keepEnvId)?.releasedAt).toBeNull()
 
       await workspaceEnvironmentService.release(keepEnvId, { keepFiles: true, force: false, options: {} })
-      expect(provisioner.release).toHaveBeenCalledTimes(1)
+      expect(provisioner.release).not.toHaveBeenCalled()
       expect(envRows().find((row) => row.id === keepEnvId)?.releasedAt).not.toBeNull()
     } finally {
       await lifecycle._doStop()
     }
   })
 
-  // Catches one inaccessible environment path (EACCES) breaking unrelated workspace registration or aborting cleanup sweeps.
-  it('isolates EACCES path-resolution errors per environment during registration and sweep', async () => {
+  // Catches one inaccessible environment path (EACCES) breaking unrelated workspace registration or aborting explicit release.
+  it('isolates EACCES path-resolution errors per environment during registration and release', async () => {
     const tempRoot = mkdtempSync(path.join(tmpdir(), 'cherry-env-eacces-'))
     const restrictedParent = path.join(tempRoot, 'restricted')
     const restrictedEnv = path.join(restrictedParent, 'env')
@@ -822,7 +799,7 @@ describe('WorkspaceEnvironmentService', () => {
       )
       expect(agentWorkspaceEnvironmentService.isClaimedByWorkspace(restrictedEnv)).toBe(true)
 
-      await service.releaseUnreferenced()
+      await service.release(accessibleEnvId, { keepFiles: false, force: false, options: {} })
       expect(provisioner.release).toHaveBeenCalledTimes(1)
       expect(provisioner.release).toHaveBeenCalledWith(
         expect.objectContaining({ path: accessibleEnv }),

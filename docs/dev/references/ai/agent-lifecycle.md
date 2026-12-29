@@ -175,9 +175,8 @@ linked to the task. With `deleteConversations`, the same transaction first moves
 conversations the task links, the ones it bound or reported into
 (`AgentTaskService.listRelatedConversationIds`), to the Recycle Bin.
 Run retention deletes run Sessions through `deleteRunSessionsPermanently`, which
-refuses a busy Session instead of aborting it. Unlike a user's permanent deletion, it
-asks nobody about workspace environments, so like the trash purge it releases the
-environments no other Session uses.
+refuses a busy Session. Removing a task run detaches its environment and preserves
+the working directory.
 
 Reconciliation reads owners including archived rows. Missing owners permit
 schedule deletion; archived owners require suspension, not deletion; active owners
@@ -349,13 +348,12 @@ or pooling its window also cancels the request.
   and leaves it to the user, which also works while the provisioning plugin is
   inactive. Otherwise the provisioner's `release` removes it; without `force`
   the host refuses while `inspectRelease` reports risks.
-- **Bulk purge** paths (`purgeSessions`, retention purge, permanent Agent
-  deletion with its Sessions, and parent `agent_workspace` deletion) then sweep
-  only the environment IDs owned by the deleted Sessions or workspace, releasing
-  those left without Sessions whose provisioner reports no risks and whose
-  directory contains no ordinary workspace. Risky ones stay unreleased on disk.
-  Permanently deleting an active Session skips the sweep: its confirmation
-  dialog asks the user to remove or keep the directory.
+- **Purging Sessions** and deleting Agents or workspaces only detach references.
+  The host records the detachment time in the same transaction as the change.
+  The environment and directory remain available after the final reference is
+  gone. Deleting a parent workspace sets the environment's workspace ID to null.
+  An explicit release from the permanent-delete dialog remains a separate action.
+  With automatic cleanup disabled, there is no implicit file removal.
 
 ## Backup and shutdown
 

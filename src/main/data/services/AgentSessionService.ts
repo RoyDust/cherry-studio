@@ -1573,6 +1573,11 @@ export class AgentSessionService {
     return this.getById(id)
   }
 
+  private touchDetachedEnvironmentsTx(tx: DbOrTx, sessionIds: string[]) {
+    for (const ids of chunk(sessionIds, SQLITE_INARRAY_CHUNK))
+      agentWorkspaceEnvironmentService.touchBeforeDetachTx(tx, ids)
+  }
+
   setWorkspaceTx(tx: DbOrTx, id: string, source: AgentSessionWorkspaceSource): void {
     const current = this.getJoinedSessionRowTx(tx, id)
     // The workspace binding is locked the moment a session has any message.
@@ -1581,6 +1586,7 @@ export class AgentSessionService {
     if (source.type === AGENT_WORKSPACE_TYPE.USER) {
       const workspace = agentWorkspaceService.getRowByIdTx(tx, source.workspaceId)
       if (workspace.id === current.session.workspaceId) return
+      if (current.session.environmentId) agentWorkspaceEnvironmentService.touchBeforeDetachTx(tx, [id])
       // Repoint first, then drop the old system workspace so the session FK never dangles.
       tx.update(sessionsTable)
         .set({ workspaceId: workspace.id, environmentId: null })
@@ -1595,6 +1601,7 @@ export class AgentSessionService {
 
     // Target is a system workspace; an existing system workspace is already correct.
     if (current.workspace.type === AGENT_WORKSPACE_TYPE.SYSTEM) return
+    if (current.session.environmentId) agentWorkspaceEnvironmentService.touchBeforeDetachTx(tx, [id])
     const workspace = agentWorkspaceService.createSystemWorkspaceForSessionTx(tx, {
       sessionId: id,
       createdAt: current.session.createdAt
@@ -1625,6 +1632,7 @@ export class AgentSessionService {
     this.assertSessionHasNoMessagesTx(tx, id)
     if (environmentId === null) {
       if (current.session.environmentId === null) return
+      agentWorkspaceEnvironmentService.touchBeforeDetachTx(tx, [id])
       tx.update(sessionsTable).set({ environmentId: null }).where(eq(sessionsTable.id, id)).run()
       return
     }
@@ -1641,6 +1649,7 @@ export class AgentSessionService {
       'update session environment'
     )
     if (current.session.environmentId === environment.id) return
+    if (current.session.environmentId) agentWorkspaceEnvironmentService.touchBeforeDetachTx(tx, [id])
     tx.update(sessionsTable).set({ environmentId: environment.id }).where(eq(sessionsTable.id, id)).run()
   }
 
@@ -2050,6 +2059,7 @@ export class AgentSessionService {
     const descendantIds = this.collectDescendantSessionIdsTx(tx, purgedIds)
     const allPurgedIds = Array.from(new Set([...purgedIds, ...descendantIds]))
     if (this.linkedToRunsTx(tx, allPurgedIds)) out.touchedRunReports = true
+    this.touchDetachedEnvironmentsTx(tx, allPurgedIds)
     for (const idChunk of chunk(purgedIds, SQLITE_INARRAY_CHUNK)) {
       tx.delete(sessionsTable).where(inArray(sessionsTable.id, idChunk)).run()
     }
@@ -2116,6 +2126,7 @@ export class AgentSessionService {
     // Collect pre-delete session IDs and descendants before DELETE because FK cascades can omit child rows from RETURNING.
     const descendantIds = this.collectDescendantSessionIdsTx(tx, workspaceSessionIds)
     const allSessionIds = Array.from(new Set([...workspaceSessionIds, ...descendantIds]))
+    this.touchDetachedEnvironmentsTx(tx, allSessionIds)
     tx.delete(sessionsTable).where(eq(sessionsTable.workspaceId, workspaceId)).run()
     deleteImportedHistoryTx(tx, allSessionIds)
     pinService.purgeForEntitiesTx(tx, 'session', allSessionIds)
@@ -2496,6 +2507,7 @@ export class AgentSessionService {
     const descendantIds = this.collectDescendantSessionIdsTx(tx, existingRootIds)
     const allDeletedIds = Array.from(new Set([...existingRootIds, ...descendantIds]))
 
+    this.touchDetachedEnvironmentsTx(tx, allDeletedIds)
     for (const idChunk of chunk(existingRootIds, SQLITE_INARRAY_CHUNK)) {
       tx.delete(sessionsTable).where(inArray(sessionsTable.id, idChunk)).run()
     }

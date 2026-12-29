@@ -102,7 +102,6 @@ interface ResolvedProvisioner {
  */
 export class WorkspaceEnvironmentService {
   private readonly operations = new Map<string, { controller: AbortController; result: Promise<AgentSessionEntity> }>()
-  private releaseSweep: Promise<void> = Promise.resolve()
 
   /** Pin one provider until the caller finishes publication or compensation, even if its registration changes. */
   withForkProvisioner<T>(
@@ -443,37 +442,6 @@ export class WorkspaceEnvironmentService {
     } finally {
       pathReservation?.()
       releaseReservation()
-    }
-  }
-
-  /**
-   * After sessions are purged: release environments left without sessions
-   * whose provisioner reports no risks. Sweeps run one at a time.
-   */
-  releaseUnreferenced(environmentIds?: readonly string[]): Promise<void> {
-    const scope = environmentIds ? [...new Set(environmentIds)] : undefined
-    if (scope && scope.length === 0) return this.releaseSweep
-    this.releaseSweep = this.releaseSweep.then(() => this.sweepUnreferenced(scope))
-    return this.releaseSweep
-  }
-
-  private async sweepUnreferenced(environmentIds?: readonly string[]): Promise<void> {
-    let environments: AgentWorkspaceEnvironmentEntity[]
-    try {
-      environments = agentWorkspaceEnvironmentService.listUnreferenced(environmentIds)
-    } catch (error) {
-      logger.warn('Listing unreferenced workspace environments failed', error as Error)
-      return
-    }
-    for (const environment of environments) {
-      try {
-        const inspection = await this.inspectRelease(environment.id)
-        if (!inspection.available || inspection.inUse || inspection.risks.length > 0) continue
-        const options = Object.fromEntries(inspection.options.map((option) => [option.id, option.defaultChecked]))
-        await this.release(environment.id, { keepFiles: false, force: false, options })
-      } catch (error) {
-        logger.warn(`Automatic release of workspace environment ${environment.id} failed`, error as Error)
-      }
     }
   }
 

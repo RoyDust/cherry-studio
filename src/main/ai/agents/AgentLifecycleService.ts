@@ -45,7 +45,6 @@ import {
   ARCHIVE_SYSTEM_WORKSPACE_JOB_KEY_PREFIX
 } from './agentArchiveWorkspaceJobHandler'
 import { enqueueScopedAutoGc, reclaimPurgedRuntimeSessions, sweepAgentOrphans } from './agentOrphanSweep'
-import { workspaceEnvironmentService } from './WorkspaceEnvironmentService'
 
 const logger = loggerService.withContext('AgentLifecycleService')
 const RETRY_AGENT_SESSION_ARCHIVE = Symbol('retry-agent-session-archive')
@@ -236,7 +235,7 @@ export class AgentLifecycleService extends BaseService {
         async (stableSessionIds) => {
           await options.onAdmitted?.()
           const runSessionIds = agentSessionService.listTaskSessionIds(taskId)
-          if (runSessionIds.length > 0) await this.deleteSessionsInternal(runSessionIds, true, 'active', true, true)
+          if (runSessionIds.length > 0) await this.deleteSessionsInternal(runSessionIds, true, 'active', true)
           await Promise.all(
             stableSessionIds.map((id) => application.get('AgentSessionRuntimeService').closeSessionForArchive(id))
           )
@@ -353,10 +352,10 @@ export class AgentLifecycleService extends BaseService {
     )
   }
 
-  /** Delete task run sessions. Nobody is asked about their environments, so unreferenced ones are released. */
+  /** Delete task run sessions without authorizing removal of their directories. */
   deleteRunSessionsPermanently(ids: string[]) {
     return this.runOperation('delete-run-sessions:' + ids.join(','), () =>
-      this.deleteSessionsInternal([...new Set(ids)], true, 'active', false, true)
+      this.deleteSessionsInternal([...new Set(ids)], true, 'active')
     )
   }
 
@@ -602,7 +601,6 @@ export class AgentLifecycleService extends BaseService {
 
         const workspaces = agentSessionService.listSystemWorkspaceSessions(expiredSessionIds)
         const tokensBySession = agentSessionMessageService.listRuntimeResumeTokensBySession(expiredSessionIds)
-        const envBySession = agentWorkspaceEnvironmentService.listEnvironmentIdsBySessions(expiredSessionIds)
         const purgedSystemWorkspacePaths: string[] = []
         const purgedIds =
           expiredSessionIds.length === 0
@@ -622,8 +620,6 @@ export class AgentLifecycleService extends BaseService {
           workspaces.filter(({ path }) => purgedSystemWorkspacePaths.includes(path))
         )
         await reclaimPurgedRuntimeSessions(resumeTokensForDeletedSessions(purgedIds, tokensBySession))
-        const purgedEnvIds = collectEnvironmentIds(envBySession, purgedIds)
-        if (purgedEnvIds.length > 0) void workspaceEnvironmentService.releaseUnreferenced(purgedEnvIds)
         return { purgedIds, hasMore: sessionIds.length === limit, deferredWorkspacePaths }
       } finally {
         for (const release of releases.reverse()) release()
@@ -637,8 +633,7 @@ export class AgentLifecycleService extends BaseService {
     ids: string[],
     permanent: boolean,
     targetState: 'active' | 'trashed' = 'trashed',
-    abortRunning = false,
-    releaseEnvironments = targetState === 'trashed'
+    abortRunning = false
   ): Promise<{ deletedIds: string[] }> {
     const deleteSessions = async () => {
       await application.get('AgentDelegationService').cancelOwnedBy(ids)
@@ -646,10 +641,6 @@ export class AgentLifecycleService extends BaseService {
       const tokensBySession = permanent
         ? agentSessionMessageService.listRuntimeResumeTokensBySession(ids)
         : new Map<string, Set<string>>()
-      const envBySession =
-        permanent && releaseEnvironments
-          ? agentWorkspaceEnvironmentService.listEnvironmentIdsBySessions(ids)
-          : new Map<string, string>()
       const archiveHold =
         !permanent && workspaces.length > 0
           ? application.get('JobManager').suspendQueue(AGENT_WORKSPACE_ARCHIVE_QUEUE)
@@ -666,11 +657,6 @@ export class AgentLifecycleService extends BaseService {
         )
         if (permanent) {
           await reclaimPurgedRuntimeSessions(resumeTokensForDeletedSessions(result.deletedIds, tokensBySession))
-          // Direct permanent deletion asks the user about the workspace environment instead.
-          if (releaseEnvironments && result.deletedIds.length > 0) {
-            const deletedEnvIds = collectEnvironmentIds(envBySession, result.deletedIds)
-            if (deletedEnvIds.length > 0) void workspaceEnvironmentService.releaseUnreferenced(deletedEnvIds)
-          }
         }
         return { deletedIds: result.deletedIds }
       } finally {
@@ -723,9 +709,6 @@ export class AgentLifecycleService extends BaseService {
       const tokensBySession = permanent
         ? agentSessionMessageService.listRuntimeResumeTokensBySession(agentSessionIds)
         : new Map<string, Set<string>>()
-      const envBySession = permanent
-        ? agentWorkspaceEnvironmentService.listEnvironmentIdsBySessions(agentSessionIds)
-        : new Map<string, string>()
       const archiveHold =
         !permanent && deleteSessions && workspaces.length > 0
           ? application.get('JobManager').suspendQueue(AGENT_WORKSPACE_ARCHIVE_QUEUE)
@@ -769,10 +752,6 @@ export class AgentLifecycleService extends BaseService {
         if (permanent && deleteSessions) {
           const deletedSessionIds = result.deletedSessionIds ?? []
           if (deletedSessionIds.length > 0) evictAgentWorkbenchTabGroups(deletedSessionIds)
-        }
-        if (permanent && purgedSessionIds.length > 0) {
-          const deletedEnvIds = collectEnvironmentIds(envBySession, purgedSessionIds)
-          if (deletedEnvIds.length > 0) void workspaceEnvironmentService.releaseUnreferenced(deletedEnvIds)
         }
         return {
           deleted: result.deleted,
@@ -971,10 +950,8 @@ export class AgentLifecycleService extends BaseService {
         await application
           .get('AgentDelegationService')
           .cancelOwnedBy(agentSessionService.listIdsByWorkspace(workspaceId))
-        const workspaceEnvIds = agentWorkspaceEnvironmentService.listActiveByWorkspace(workspaceId).map((env) => env.id)
         const result = agentSessionService.deleteWorkspaceCascadeWithImpact(workspaceId)
         await this.finishDeletion(result.deletedIds, result.deliveryResults)
-        if (workspaceEnvIds.length > 0) void workspaceEnvironmentService.releaseUnreferenced(workspaceEnvIds)
         return { deletedIds: result.deletedIds }
       },
       true
@@ -1078,13 +1055,4 @@ export class AgentLifecycleService extends BaseService {
   private sameIds(first: string[], second: string[]): boolean {
     return first.length === second.length && first.every((id, index) => id === second[index])
   }
-}
-
-function collectEnvironmentIds(envBySession: Map<string, string>, sessionIds: readonly string[]): string[] {
-  const result = new Set<string>()
-  for (const sessionId of sessionIds) {
-    const envId = envBySession.get(sessionId)
-    if (envId) result.add(envId)
-  }
-  return [...result]
 }
