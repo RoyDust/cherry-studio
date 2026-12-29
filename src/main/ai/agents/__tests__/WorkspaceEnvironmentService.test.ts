@@ -348,6 +348,32 @@ describe('WorkspaceEnvironmentService', () => {
     expect(await service.inspectRelease(envId, first.id)).toMatchObject({ inUse: true })
   })
 
+  it('rejects stale retention eligibility if a session detached during plugin inspection', async () => {
+    const session = await create()
+    const id = session.environmentId!
+    dbh.db.delete(agentSessionTable).where(eq(agentSessionTable.id, session.id)).run()
+    const cutoffMs = Date.now() + 1
+    Object.assign(provisioner, { supportsUnattendedRelease: true })
+    vi.mocked(provisioner.inspectRelease).mockImplementationOnce(async () => {
+      dbh.db
+        .update(agentWorkspaceEnvironmentTable)
+        .set({ updatedAt: cutoffMs + 1000 })
+        .where(eq(agentWorkspaceEnvironmentTable.id, id))
+        .run()
+      return { risks: [], options: [] }
+    })
+    await expect(
+      service.release(id, {
+        keepFiles: false,
+        force: false,
+        options: {},
+        unattended: { cutoffMs, isCurrent: () => true }
+      })
+    ).rejects.toMatchObject({ code: WorkspaceEnvironmentErrorCode.RELEASE_RISKS })
+    expect(provisioner.release).not.toHaveBeenCalled()
+    expect(envRows().find((row) => row.id === id)?.releasedAt).toBeNull()
+  })
+
   it('refuses unattended inspection and removal for an older provisioner that ignores new options', async () => {
     const session = await create()
     const id = session.environmentId!

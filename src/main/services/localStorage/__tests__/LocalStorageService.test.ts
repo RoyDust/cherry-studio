@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PluginError, PluginErrorCode } from '@cherrystudio/plugin-sdk'
 import type * as AgentWorkspaceEnvironmentServiceModule from '@data/services/AgentWorkspaceEnvironmentService'
+import type * as ReleaseModule from '@main/ai/agents/WorkspaceEnvironmentService'
 import type * as CacheCleanupModule from '@main/services/cacheCleanup'
 import { localStorageErrorCodes } from '@shared/ipc/errors/localStorage'
 
@@ -98,7 +99,8 @@ vi.mock('@data/services/AgentWorkspaceService', () => ({
   }
 }))
 
-vi.mock('@main/ai/agents/WorkspaceEnvironmentService', () => ({
+vi.mock('@main/ai/agents/WorkspaceEnvironmentService', async (importOriginal) => ({
+  isPastRetention: (await importOriginal<typeof ReleaseModule>()).isPastRetention,
   workspaceEnvironmentService: {
     inspectRelease: inspectReleaseMock,
     release: releaseMock,
@@ -127,7 +129,7 @@ describe('LocalStorageService', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks()
-    rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cherry-local-storage-'))
+    rootDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cherry-local-storage-')))
     appUserData = path.join(rootDir, 'userData')
     appDataDir = path.join(appUserData, 'Data')
     worktreesRoot = path.join(rootDir, 'cherry-home', 'worktrees')
@@ -709,4 +711,317 @@ describe('LocalStorageService', () => {
     expect(callArgs?.[1]?.excludedPaths).toBeInstanceOf(Set)
     expect(callArgs?.[1]?.excludedPaths?.has(path.resolve(customInCanonicalData))).toBe(true)
   })
+  it('skips unknown row activity and unsupported retention values without dispatching release', async () => {
+    const file = path.join(worktreesRoot, 'tracked')
+    await writeSizedFile(file, 12)
+    const old = '2020-01-01T00:00:00.000Z'
+    listUnreferencedMock.mockReturnValue([{ id: 'unknown', path: worktreesRoot, createdAt: old, updatedAt: 'unknown' }])
+    expect((await cleanup.sweepExpiredEnvironments(() => 7)).skippedCount).toBe(1)
+    expect((await cleanup.sweepExpiredEnvironments(() => 1)).skippedCount).toBe(0)
+    expect(inspectReleaseMock).not.toHaveBeenCalled()
+    expect(releaseMock).not.toHaveBeenCalled()
+  })
+
+  it('sweepExpiredEnvironments skips recently modified ignored files inside node_modules and cancels if policy turns off during sizing', async () => {
+    const now = Date.UTC(2026, 11, 21, 0, 0, 0)
+    const oldDate = new Date(now - 20 * 24 * 60 * 60 * 1000)
+    const recentDate = new Date(now - 2 * 24 * 60 * 60 * 1000)
+    const oldIso = oldDate.toISOString()
+
+    // Case 1: recently modified file inside node_modules with old parent & root timestamps.
+    const nmEnv = path.join(worktreesRoot, 'b', 'nm-env')
+    const nmFile = path.join(nmEnv, 'node_modules', 'pkg', 'local.env')
+    await writeSizedFile(nmFile, 32)
+    await fs.utimes(nmFile, recentDate, recentDate)
+    await fs.utimes(path.join(nmEnv, 'node_modules', 'pkg'), oldDate, oldDate)
+    await fs.utimes(path.join(nmEnv, 'node_modules'), oldDate, oldDate)
+    await fs.utimes(nmEnv, oldDate, oldDate)
+
+    listUnreferencedMock.mockReturnValue([{ id: 'env-nm', path: nmEnv, createdAt: oldIso, updatedAt: oldIso }])
+    const nmResult = await cleanup.sweepExpiredEnvironments(() => 14, now)
+    expect(nmResult.releasedCount).toBe(0)
+    expect(nmResult.skippedCount).toBe(1)
+    expect(releaseMock).not.toHaveBeenCalled()
+
+    // Case 2: policy switches to 0 during async measurePaths right before release admission.
+    const safeEnv = path.join(worktreesRoot, 'b', 'safe-env')
+    await writeSizedFile(path.join(safeEnv, 'file.bin'), 64)
+    await fs.utimes(path.join(safeEnv, 'file.bin'), oldDate, oldDate)
+    await fs.utimes(safeEnv, oldDate, oldDate)
+
+    listUnreferencedMock.mockReturnValue([{ id: 'env-safe', path: safeEnv, createdAt: oldIso, updatedAt: oldIso }])
+    let liveDays = 14
+    const originalLstat = fs.lstat.bind(fs)
+    let flipped = false
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (...args) => {
+      const result = await originalLstat(...args)
+      // Flip policy to Off after inspectRelease starts final sizing (once inspectRelease has been called).
+      if (!flipped && inspectReleaseMock.mock.calls.length > 0 && String(args[0]).endsWith('file.bin')) {
+        flipped = true
+        liveDays = 0
+      }
+      return result
+    })
+    try {
+      const cancelResult = await cleanup.sweepExpiredEnvironments(() => liveDays, now)
+      expect(cancelResult.releasedCount).toBe(0)
+      expect(releaseMock).not.toHaveBeenCalled()
+    } finally {
+      lstatSpy.mockRestore()
+    }
+  })
+
+  it('sweepExpiredEnvironments rechecks filesystem activity right before release admission', async () => {
+    const now = Date.UTC(2026, 11, 21, 0, 0, 0)
+    const oldDate = new Date(now - 20 * 24 * 60 * 60 * 1000)
+    const recentDate = new Date(now - 2 * 24 * 60 * 60 * 1000)
+    const oldIso = oldDate.toISOString()
+
+    const envDir = path.join(worktreesRoot, 'b', 'edited-mid-sweep')
+    const ignoredFile = path.join(envDir, '.env')
+    await writeSizedFile(ignoredFile, 32)
+    await fs.utimes(ignoredFile, oldDate, oldDate)
+    await fs.utimes(envDir, oldDate, oldDate)
+
+    listUnreferencedMock.mockReturnValue([{ id: 'env-edit', path: envDir, createdAt: oldIso, updatedAt: oldIso }])
+    inspectReleaseMock.mockImplementationOnce(async () => {
+      // Simulate an ignored file being edited while inspectRelease / sizing runs.
+      await fs.utimes(ignoredFile, recentDate, recentDate)
+      return { available: true, inUse: false, pluginId: 'test.storage', risks: [], options: [] }
+    })
+
+    const result = await cleanup.sweepExpiredEnvironments(() => 14, now)
+    expect(result.releasedCount).toBe(0)
+    expect(result.skippedCount).toBe(1)
+    expect(releaseMock).not.toHaveBeenCalled()
+  })
+
+  it('sweepExpiredEnvironments rechecks filesystem activity after sizing', async () => {
+    const now = Date.UTC(2026, 11, 21, 0, 0, 0)
+    const oldDate = new Date(now - 20 * 24 * 60 * 60 * 1000)
+    const recentDate = new Date(now - 2 * 24 * 60 * 60 * 1000)
+    const oldIso = oldDate.toISOString()
+
+    const envDir = path.join(worktreesRoot, 'b', 'edited-during-sizing')
+    const trackedFile = path.join(envDir, 'tracked.txt')
+    await writeSizedFile(trackedFile, 32)
+    await fs.utimes(trackedFile, oldDate, oldDate)
+    await fs.utimes(envDir, oldDate, oldDate)
+
+    listUnreferencedMock.mockReturnValue([{ id: 'env-sizing', path: envDir, createdAt: oldIso, updatedAt: oldIso }])
+    inspectReleaseMock.mockResolvedValueOnce({
+      available: true,
+      inUse: false,
+      pluginId: 'test.storage',
+      risks: [],
+      options: []
+    })
+
+    const originalRealpath = fs.realpath.bind(fs)
+    let touched = false
+    const realpathSpy = vi.spyOn(fs, 'realpath').mockImplementation(async (targetPath, ...rest) => {
+      const result = await originalRealpath(targetPath, ...rest)
+      // Touch a tracked file after activity checks already ran, while sizing is in progress.
+      if (!touched && path.resolve(String(targetPath)) === path.resolve(envDir)) {
+        touched = true
+        await fs.utimes(trackedFile, recentDate, recentDate)
+      }
+      return result
+    })
+
+    try {
+      const result = await cleanup.sweepExpiredEnvironments(() => 14, now)
+      expect(result.releasedCount).toBe(0)
+      expect(result.skippedCount).toBe(1)
+      expect(releaseMock).not.toHaveBeenCalled()
+    } finally {
+      realpathSpy.mockRestore()
+    }
+  })
+
+  it('sweepExpiredEnvironments releases eligible expired environments and continues after errors', async () => {
+    const now = Date.UTC(2026, 11, 21, 0, 0, 0)
+    const oldDate = new Date(now - 20 * 24 * 60 * 60 * 1000)
+    const recentDate = new Date(now - 2 * 24 * 60 * 60 * 1000)
+    const oldIso = oldDate.toISOString()
+
+    const expiredSafePath = path.join(worktreesRoot, 'b', 'expired-safe')
+    const recentMtimePath = path.join(worktreesRoot, 'b', 'recent-mtime')
+    const expiredRiskyPath = path.join(worktreesRoot, 'b', 'expired-risky')
+    const expiredInUsePath = path.join(worktreesRoot, 'b', 'expired-in-use')
+    const expiredUnavailablePath = path.join(worktreesRoot, 'b', 'expired-unavailable')
+    const expiredFailPath = path.join(worktreesRoot, 'b', 'expired-fail')
+    const realTargetPath = path.join(outsideDir, 'symlink-real')
+    const symlinkPath = path.join(worktreesRoot, 'b', 'expired-symlink')
+    const missingPath = path.join(worktreesRoot, 'b', 'expired-missing')
+
+    await writeSizedFile(path.join(expiredSafePath, 'a.bin'), 120)
+    await writeSizedFile(path.join(recentMtimePath, 'b.bin'), 80)
+    await writeSizedFile(path.join(expiredRiskyPath, 'c.bin'), 90)
+    await writeSizedFile(path.join(expiredInUsePath, 'd.bin'), 50)
+    await writeSizedFile(path.join(expiredUnavailablePath, 'e.bin'), 60)
+    await writeSizedFile(path.join(expiredFailPath, 'f.bin'), 70)
+    await writeSizedFile(path.join(realTargetPath, 'g.bin'), 40)
+    await fs.symlink(realTargetPath, symlinkPath)
+
+    for (const [dir, file] of [
+      [expiredSafePath, 'a.bin'],
+      [expiredRiskyPath, 'c.bin'],
+      [expiredInUsePath, 'd.bin'],
+      [expiredUnavailablePath, 'e.bin'],
+      [expiredFailPath, 'f.bin']
+    ]) {
+      await fs.utimes(path.join(dir, file), oldDate, oldDate)
+      await fs.utimes(dir, oldDate, oldDate)
+    }
+    await fs.utimes(path.join(recentMtimePath, 'b.bin'), recentDate, recentDate)
+    await fs.utimes(recentMtimePath, recentDate, recentDate)
+
+    // Place the failing candidate before the eligible succeeding candidate to prove the loop does not break early.
+    listUnreferencedMock.mockReturnValue([
+      { id: 'env-fail', path: expiredFailPath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-recent-mtime', path: recentMtimePath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-missing', path: missingPath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-risky', path: expiredRiskyPath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-in-use', path: expiredInUsePath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-unavailable', path: expiredUnavailablePath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-symlink', path: symlinkPath, createdAt: oldIso, updatedAt: oldIso },
+      { id: 'env-safe', path: expiredSafePath, createdAt: oldIso, updatedAt: oldIso }
+    ])
+
+    inspectReleaseMock.mockImplementation((id: string) => {
+      if (id === 'env-risky') {
+        return Promise.resolve({
+          available: true,
+          inUse: false,
+          pluginId: 'test.storage',
+          risks: [{ messageKey: 'worktree.risk.uncommitted', params: { count: 1 } }],
+          options: []
+        })
+      }
+      if (id === 'env-in-use') {
+        return Promise.resolve({ available: true, inUse: true, pluginId: 'test.storage', risks: [], options: [] })
+      }
+      if (id === 'env-unavailable') {
+        return Promise.resolve({ available: false, inUse: false, pluginId: 'test.storage', risks: [], options: [] })
+      }
+      return Promise.resolve({
+        available: true,
+        inUse: false,
+        pluginId: 'test.storage',
+        risks: [],
+        options: [{ id: 'deleteBranch', labelKey: 'worktree.release.delete_branch', defaultChecked: true }]
+      })
+    })
+    releaseMock.mockImplementation((id: string) => {
+      if (id === 'env-fail') return Promise.reject(new Error('git remove failed'))
+      return Promise.resolve(undefined)
+    })
+
+    const result = await cleanup.sweepExpiredEnvironments(() => 14, now)
+    expect(result).toEqual({
+      releasedCount: 1,
+      skippedCount: 6,
+      failedCount: 1,
+      freedBytes: 120
+    })
+    expect(releaseMock).toHaveBeenCalledTimes(2)
+    expect(releaseMock).toHaveBeenNthCalledWith(1, 'env-fail', {
+      keepFiles: false,
+      force: false,
+      options: { deleteBranch: true },
+      unattended: expect.objectContaining({ cutoffMs: expect.any(Number), isCurrent: expect.any(Function) })
+    })
+    expect(releaseMock).toHaveBeenNthCalledWith(2, 'env-safe', {
+      keepFiles: false,
+      force: false,
+      options: { deleteBranch: true },
+      unattended: expect.objectContaining({ cutoffMs: expect.any(Number), isCurrent: expect.any(Function) })
+    })
+  })
+
+  it('catches an in-place edit to an already-visited file during the final activity scan', async () => {
+    const now = Date.UTC(2026, 11, 21, 0, 0, 0)
+    const oldDate = new Date(now - 20 * 24 * 60 * 60 * 1000)
+    const recentDate = new Date(now - 2 * 24 * 60 * 60 * 1000)
+    const oldIso = oldDate.toISOString()
+
+    const envDir = path.join(worktreesRoot, 'b', 'edited-during-final-scan')
+    const fileA = path.join(envDir, 'a.bin')
+    const fileZ = path.join(envDir, 'z.bin')
+    await writeSizedFile(fileA, 32)
+    await writeSizedFile(fileZ, 32)
+    await fs.utimes(fileA, oldDate, oldDate)
+    await fs.utimes(fileZ, oldDate, oldDate)
+    await fs.utimes(envDir, oldDate, oldDate)
+
+    listUnreferencedMock.mockReturnValue([{ id: 'env-race', path: envDir, createdAt: oldIso, updatedAt: oldIso }])
+    inspectReleaseMock.mockResolvedValueOnce({
+      available: true,
+      inUse: false,
+      pluginId: 'test.storage',
+      risks: [],
+      options: []
+    })
+
+    const originalLstat = fs.lstat.bind(fs)
+    let touched = false
+    const visits = new Map<string, number>()
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (targetPath, ...rest) => {
+      const result = await originalLstat(targetPath, ...rest)
+      const file = String(targetPath)
+      if (file === fileA || file === fileZ) {
+        visits.set(file, (visits.get(file) ?? 0) + 1)
+        const other = file === fileA ? fileZ : fileA
+        // Both files were sized and then visited by pass one. Change the sibling after its snapshot.
+        if (!touched && visits.get(file) === 2 && visits.get(other) === 2) {
+          touched = true
+          await fs.utimes(other, recentDate, recentDate)
+        }
+      }
+      return result
+    })
+
+    try {
+      const result = await cleanup.sweepExpiredEnvironments(() => 14, now)
+      expect(touched).toBe(true)
+      expect(result.releasedCount).toBe(0)
+      expect(result.skippedCount).toBe(1)
+      expect(releaseMock).not.toHaveBeenCalled()
+    } finally {
+      lstatSpy.mockRestore()
+    }
+  })
+
+  it.each([0, 90])(
+    'does not release when the policy changes from 7 to %i during the last activity scan',
+    async (days) => {
+      const now = Date.now()
+      const old = new Date(now - 20 * 86400000)
+      const root = path.join(worktreesRoot, 'flip')
+      const file = path.join(root, 'a')
+      await writeSizedFile(file, 16)
+      await fs.utimes(file, old, old)
+      await fs.utimes(root, old, old)
+      listUnreferencedMock.mockReturnValue([
+        { id: 'flip', path: root, createdAt: old.toISOString(), updatedAt: old.toISOString() }
+      ])
+      const original = fs.lstat.bind(fs)
+      let visits = 0
+      let policy = 7
+      const spy = vi.spyOn(fs, 'lstat').mockImplementation(async (target, ...rest) => {
+        const stats = await original(target, ...rest)
+        if (String(target) === file && ++visits === 3) policy = days
+        return stats
+      })
+      try {
+        const result = await cleanup.sweepExpiredEnvironments(() => policy, now)
+        expect(policy).toBe(days)
+        expect(result.releasedCount).toBe(0)
+        expect(releaseMock).not.toHaveBeenCalled()
+      } finally {
+        spy.mockRestore()
+      }
+    }
+  )
 })

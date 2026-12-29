@@ -413,7 +413,13 @@ export class WorkspaceEnvironmentService {
                 throw new IpcError(WorkspaceEnvironmentErrorCode.RELEASE_RISKS, 'Releasing would lose work', { risks })
               }
             }
-            if (input.unattended && (input.force || ctx.signal.aborted || !input.unattended.isCurrent())) {
+            if (
+              input.unattended &&
+              (input.force ||
+                ctx.signal.aborted ||
+                !input.unattended.isCurrent() ||
+                !isPastRetention(this.getUnreleased(environmentId), input.unattended.cutoffMs))
+            ) {
               throw new IpcError(WorkspaceEnvironmentErrorCode.RELEASE_RISKS, 'Unattended release cancelled')
             }
             // Plugin inspection can yield while the host receives new claims.
@@ -754,3 +760,9 @@ async function validateProvisionerInput<T>(
 }
 
 export const workspaceEnvironmentService = new WorkspaceEnvironmentService()
+
+export function isPastRetention(row: { createdAt: string; updatedAt: string }, cutoffMs: number) {
+  const created = Date.parse(row.createdAt)
+  const updated = Date.parse(row.updatedAt)
+  return created > 0 && updated > 0 && Math.max(created, updated) <= cutoffMs
+}
