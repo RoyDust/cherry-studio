@@ -1027,12 +1027,13 @@ describe('CacheCleanupService', () => {
       plannedDeleteBytes: 25 // inside Data/Files
     })
 
-    const { results, appDataOverlapBytes } = await cacheCleanupService.inspectWithOverlap([
+    const { results, appDataOverlapBytes, filesOverlapBytes } = await cacheCleanupService.inspectWithOverlap([
       'orphaned_data',
       'legacy_v1'
     ])
     const orphanResult = results.find((r) => r.group === 'orphaned_data')
     expect(orphanResult?.size.bytes).toBe(41) // 25 + 10 + 6
+    expect(filesOverlapBytes).toBe(25)
     expect(appDataOverlapBytes).toBe(35) // 25 (Data/Files) + 10 (Data/KnowledgeBase), excludes Data.restore (6)
   })
 

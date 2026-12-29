@@ -84,6 +84,8 @@ function collectRestoreTargets(): Promise<{ targets: CleanupTarget[]; issues: Ca
 
 export interface OrphanedDataInspection {
   snapshot: CacheCleanupSizeSnapshot
+  /** Reclaimable attachment bytes included in the app data overlap below. */
+  filesOverlapBytes: number
   /** Bytes from orphaned data that physically reside inside `app.userdata.data`. */
   appDataOverlapBytes: number
 }
@@ -140,6 +142,7 @@ export async function inspectOrphanedDataDetailed(
       },
       'exact'
     ),
+    filesOverlapBytes,
     appDataOverlapBytes: filesOverlapBytes + knowledgeInAppDataMeasurement.bytes
   }
 }

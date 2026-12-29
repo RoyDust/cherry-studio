@@ -1,6 +1,6 @@
 # Agent Note: 本地存储与托管工作区保留策略
 
-Status: proposed
+Status: implemented
 
 [English](2026-12-29-local-storage.md) | 中文
 
@@ -38,11 +38,11 @@ Status: proposed
 - 从空风险列表推断支持无人值守释放，会让旧版插件悄然忽略更严格的模式。在插件明确声明支持前跳过。
 - 在任意自定义根目录查找孤立目录可能将无关目录列为可删除项。仅扫描默认托管根目录。
 
-## 提案
+## 决策
 
 1. 在数据设置中展示存储概览和各类缓存清理操作。主进程在统计时解析受保护路径，清理时再次解析。不可拆分的清理目标与受保护路径重叠时跳过，并报告清理未完成。清理后若刷新失败，作废旧容量。
-2. 按需加载详细清单。宿主管理[派生工作区](../../implemented/architecture/2026-12-03-plugin-derived-workspaces.md)的身份、会话引用与路径预占。Git 插件声明在此展示的设置，发现仓库和工作树，提供分支描述并解释 Git 元数据。沿用现有设置键。
-3. 批量释放仅限页面快照中标为安全的环境 ID，并在预占期间复查引用和风险。说明[常规 Git 清理](../../implemented/feature/2026-12-03-git-github-plugins.md)可能移除被忽略的文件。删除未登记目录和未使用的仓库须经明确确认。保护关联工作树和正在克隆的仓库。移除克隆仓库前提示仅存在于本地的工作可能丢失。
+2. 按需加载详细清单。宿主管理[派生工作区](../architecture/2026-12-03-plugin-derived-workspaces.md)的身份、会话引用与路径预占。Git 插件声明在此展示的设置，发现仓库和工作树，提供分支描述并解释 Git 元数据。沿用现有设置键。
+3. 批量释放仅限页面快照中标为安全的环境 ID，并在预占期间复查引用和风险。说明[常规 Git 清理](./2026-12-03-git-github-plugins.md)可能移除被忽略的文件。仅允许移除默认根目录下符合自动生成布局的未登记空目录。移除这类目录和未使用的仓库须经明确确认。保护关联工作树和正在克隆的仓库。移除克隆仓库前提示仅存在于本地的工作可能丢失。
 4. 通过 JobManager 调度定期释放。默认关闭，可选择保留 7、14、30 或 90 天。要求当前目录提供方明确支持无人值守释放。保留被忽略的文件，活动状态不明时跳过。策略变更或关闭应用时撤销尚未获准的释放，等待在途任务结束。偏好写入失败时提示用户。
 5. 独立注册生命周期（`AgentWorkspaceProvisioner`）、环境存储（`AgentWorkspaceStorageProvider`）和仓库存储（`AgentRepositoryStorageProvider`）。保留原有生命周期协议及磁盘路径。宿主按插件和提供方标识汇总根目录和用量，展示插件给出的描述。移除前重新解析归属，缺失或有歧义时拒绝操作。Git 插件负责发现、风险检查、关联工作树、克隆锁和实际移除。
 6. 单个或批量彻底清除会话、删除工作区时只解除引用。最后一个引用消失后保留环境记录和工作目录。此规则取代派生工作区方案中的即时回收。仍可明确确认释放。手动批量与定时任务共用候选复核逻辑，最终通过 `WorkspaceEnvironmentService.release` 在锁内复查。自动清理关闭时不安排回收，开启时仅在保留期届满且安全检查通过后释放。
@@ -51,15 +51,15 @@ Status: proposed
 
 保留现有环境 ID、路径、偏好键和生命周期调用。存储发现为可选能力，插件可以独立接入任一存储能力。已有目录无需迁移。此前依赖即时回收的用户可手动释放选中的环境，或开启保留期清理。
 
-## 验收标准
-
-- AC1 — 清理应用缓存时保留嵌套的托管工作目录并报告跳过的目标。刷新失败后不再显示清理前的容量。（验证：单元测试、渲染进程）
-- AC2 — 打开概览时推迟加载详细清单。用户可以查看环境和仓库，并在已有值的基础上编辑插件声明的设置。（验证：单元测试、渲染进程）
-- AC3 — 批量释放范围不会超出已展示的候选项。手动移除时保护仍有引用的路径、克隆暂存目录和关联工作树，并说明本地文件风险。（验证：单元测试、渲染进程）
-- AC4 — 定期释放跳过不支持该能力的插件、含忽略文件的目录和近期有活动的工作树。最终扫描期间变更策略将阻止释放。保存失败时用户可见提示。（验证：单元测试、渲染进程）
-- AC5 — 环境插件可独立工作。多个提供方的根目录均参与统计。注册顺序、失效或错误的归属信息无法导致跨提供方删除。（验证：单元测试）
-- AC6 — 单个和批量清除会话、删除工作区均保留失去最后引用的工作树。只有经确认的释放或符合保留策略的定时清理才能移除它。（验证：数据库、单元测试）
-
-## 风险
+## 影响
 
 Git 插件和宿主独立更新。能力缺失时可执行的操作会减少。文件系统扫描无法阻止外部写入。最后一次策略检查发生在发起破坏性操作之前，无法撤销已执行的命令。
+
+## 验证
+
+- AC1 — `CacheCleanupService.test.ts` 验证清理会保留容量扫描后登记的嵌套工作树。`LocalStorageSettings.test.tsx` 验证刷新失败后不再显示清理前的容量。
+- AC2 — `LocalStorageService.test.ts` 和 `LocalStorageSettings.test.tsx` 验证详细清单仅在用户打开时加载。`PluginSurfaceSlots.test.tsx` 验证设置项的位置与键名前缀无关。
+- AC3 — `LocalStorageSettings.test.tsx` 验证仅提交确认过的 ID。`WorkspaceEnvironmentService.test.ts`、`clone.test.ts` 和 `repositoryStorageProvider.test.ts` 覆盖实时引用、克隆暂存目录、关联工作树以及列表加载后新增的本地文件。
+- AC4 — `WorkspaceEnvironmentService.test.ts` 和 `worktreeProvisioner.test.ts` 验证拒绝不支持或有风险的释放。`LocalStorageService.test.ts` 检测扫描期间的文件编辑和策略变更。`WorkspaceEnvironmentRetentionService.test.ts` 验证关闭应用时的行为。`LocalStorageSettings.test.tsx` 验证保存失败时显示提示。
+- AC5 — `LocalStorageService.test.ts` 验证反向注册、多个根目录、归属歧义和跨提供方拒绝删除。`workspaceStorageProvider.test.ts` 只注册环境能力。
+- AC6 — `WorkspaceEnvironmentService.test.ts` 和 `AgentJobsService.test.ts` 验证清空回收站、到期清除、删除 Agent、工作区或任务会话后保留目录。解除引用时在同一事务中记录时间，保证至少一个完整保留期。

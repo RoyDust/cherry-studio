@@ -42,11 +42,11 @@ const localStorageCategoryKeySchema = z.enum([
   'cache_logs'
 ])
 const localStorageCompletenessSchema = z.enum(['complete', 'partial'])
-const localStorageCategoryUsageSchema = z.object({
-  key: localStorageCategoryKeySchema,
+const localStorageSizeSchema = z.object({
   bytes: z.number().int().nonnegative().nullable(),
   completeness: localStorageCompletenessSchema
 })
+const localStorageCategoryUsageSchema = localStorageSizeSchema.extend({ key: localStorageCategoryKeySchema })
 const localStorageClonedRepoSchema = z.object({
   providerId: z.string().min(1),
   pluginId: z.string(),
@@ -64,6 +64,14 @@ const localStorageOverviewSchema = z.object({
     freeBytes: z.number().int().nonnegative().nullable()
   }),
   categories: z.array(localStorageCategoryUsageSchema),
+  breakdown: z.object({
+    files: localStorageSizeSchema,
+    database: localStorageSizeSchema,
+    other: localStorageSizeSchema,
+    toolchain: localStorageSizeSchema,
+    runtime: localStorageSizeSchema,
+    ovms: localStorageSizeSchema
+  }),
   totalBytes: z.number().int().nonnegative(),
   completeness: localStorageCompletenessSchema,
   paths: z.object({

@@ -150,6 +150,10 @@ describe('LocalStorageService', () => {
           return appUserData
         case 'app.userdata.data':
           return appDataDir
+        case 'feature.files.data':
+          return path.join(appDataDir, 'Files')
+        case 'app.database.file':
+          return path.join(appDataDir, 'db.sqlite')
         case 'app.userdata.runtime':
           return path.join(appUserData, 'Runtime')
         case 'app.userdata.runtime.models':
@@ -245,6 +249,7 @@ describe('LocalStorageService', () => {
         { group: 'orphaned_data', size: { bytes: 25, accuracy: 'exact', completeness: 'complete' } },
         { group: 'legacy_v1', size: { bytes: 0, accuracy: 'estimated', completeness: 'complete' } }
       ],
+      filesOverlapBytes: 25,
       appDataOverlapBytes: 25
     })
     listAllActiveWithDetailsMock.mockReturnValue([])
@@ -276,6 +281,9 @@ describe('LocalStorageService', () => {
     await writeSizedFile(path.join(normalRepo, 'file.txt'), 300)
     await writeSizedFile(path.join(appDataDir, 'db.sqlite'), 500)
     await writeSizedFile(path.join(appDataDir, 'Files', 'orphan.bin'), 25)
+    await writeSizedFile(path.join(appDataDir, 'Files', 'kept.bin'), 65)
+    await writeSizedFile(path.join(appDataDir, 'db.sqlite-wal'), 15)
+    await writeSizedFile(path.join(appDataDir, 'other.bin'), 20)
     await writeSizedFile(path.join(appUserData, 'Runtime', 'models', 'model.bin'), 600)
     await writeSizedFile(path.join(appUserData, 'Runtime', 'trace', 'run.log'), 120)
     await writeSizedFile(path.join(appUserData, 'Runtime', 'misc', 'helper.bin'), 70)
@@ -310,7 +318,16 @@ describe('LocalStorageService', () => {
     const byKey = Object.fromEntries(overview.categories.map((c) => [c.key, c.bytes]))
     expect(byKey.worktrees).toBe(250)
     expect(byKey.repos).toBe(300) // excludes nestedWorktree placed inside reposRoot
-    expect(byKey.app_data).toBe(500) // 525 raw - 25 overlap
+    expect(byKey.app_data).toBe(600)
+    expect(overview.breakdown).toMatchObject({
+      database: { bytes: 515 },
+      files: { bytes: 65 },
+      other: { bytes: 20 },
+      toolchain: { bytes: 280 },
+      runtime: { bytes: 70 },
+      ovms: { bytes: 90 }
+    })
+    expect(overview.paths.appDataPath).toBe(appDataDir)
     expect(byKey.local_models).toBe(710) // 600 + 110
     expect(byKey.dependencies).toBe(440) // 280 + 70 + 90
     expect(byKey.cache_logs).toBe(175)
@@ -591,6 +608,7 @@ describe('LocalStorageService', () => {
         { group: 'orphaned_data', size: { bytes: 0, accuracy: 'exact', completeness: 'complete' } },
         { group: 'legacy_v1', size: { bytes: 0, accuracy: 'estimated', completeness: 'complete' } }
       ],
+      filesOverlapBytes: 0,
       appDataOverlapBytes: 0
     })
     listActivePathsMock.mockReturnValue([customInAppData])
@@ -688,7 +706,11 @@ describe('LocalStorageService', () => {
         size: { bytes: 0, accuracy: 'estimated' as const, completeness: 'complete' as const }
       }
     ]
-    cacheInspectWithOverlapMock.mockResolvedValueOnce({ results: cacheResults, appDataOverlapBytes: 0 })
+    cacheInspectWithOverlapMock.mockResolvedValueOnce({
+      results: cacheResults,
+      filesOverlapBytes: 0,
+      appDataOverlapBytes: 0
+    })
     listActivePathsMock.mockReturnValue([customInCanonicalData])
     listAllActiveWithDetailsMock.mockReturnValue([
       {

@@ -82,9 +82,10 @@ class CacheCleanupService {
   public async inspectWithOverlap(
     groups: CacheCleanupGroup[],
     options?: { readonly excludedPaths?: ReadonlySet<string> }
-  ): Promise<{ results: CacheCleanupGroupInspection[]; appDataOverlapBytes: number }> {
+  ): Promise<{ results: CacheCleanupGroupInspection[]; appDataOverlapBytes: number; filesOverlapBytes: number }> {
     const excludedPaths = new Set([...(await protectedStoragePaths()), ...(options?.excludedPaths ?? [])])
     let appDataOverlapBytes = 0
+    let filesOverlapBytes = 0
     const results = await Promise.all(
       groups.map(async (group): Promise<CacheCleanupGroupInspection> => {
         if (group !== 'orphaned_data' && group !== 'legacy_v1') return inspectGroup(group, excludedPaths)
@@ -92,8 +93,9 @@ class CacheCleanupService {
           const detailed =
             group === 'orphaned_data'
               ? await inspectOrphanedDataDetailed(excludedPaths)
-              : await inspectLegacyV1Detailed(excludedPaths)
+              : { ...(await inspectLegacyV1Detailed(excludedPaths)), filesOverlapBytes: 0 }
           appDataOverlapBytes += detailed.appDataOverlapBytes
+          filesOverlapBytes += detailed.filesOverlapBytes
           return { group, size: detailed.snapshot }
         } catch (error) {
           logger.error('Unexpected cache cleanup inspection failure', { group, error })
@@ -107,7 +109,7 @@ class CacheCleanupService {
         }
       })
     )
-    return { results, appDataOverlapBytes }
+    return { results, appDataOverlapBytes, filesOverlapBytes }
   }
 
   public run(groups: CacheCleanupGroup[]): Promise<CacheCleanupRunResult> {

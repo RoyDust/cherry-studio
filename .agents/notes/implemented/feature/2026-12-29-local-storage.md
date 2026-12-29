@@ -1,6 +1,6 @@
 # Agent Note: Local storage and managed workspace retention
 
-Status: proposed
+Status: implemented
 
 English | [中文](2026-12-29-local-storage.zh.md)
 
@@ -38,11 +38,11 @@ A provider must identify its own resources and be able to check them again befor
 - Inferring unattended support from an empty risk list would let older plugins silently ignore the stricter mode. Skip them until they opt in.
 - Scanning arbitrary custom roots for orphans could offer unrelated directories for removal. Limit discovery to the default managed root.
 
-## Proposal
+## Decision
 
 1. In Data Settings, show a storage overview and per-category cache actions. Resolve protected paths in main for inspection and again at cleanup. Skip an indivisible target on overlap and report incomplete cleanup. Invalidate the old size after a clear if refresh fails.
-2. Load detailed inventories on demand. Keep [derived workspace](../../implemented/architecture/2026-12-03-plugin-derived-workspaces.md) identity, session references and reservations in the host. Let the Git plugin declare which settings appear here, discover repositories and checkouts, describe branches and interpret Git metadata. Keep existing setting keys.
-3. Restrict batch release to the safe environment IDs in the displayed snapshot and recheck references and risks under reservation. Explain that [ordinary Git cleanup](../../implemented/feature/2026-12-03-git-github-plugins.md) can remove ignored files. Require explicit confirmation for unregistered directories and unused repositories. Protect linked checkouts and in-progress clones. Warn about local-only work before removing a clone.
+2. Load detailed inventories on demand. Keep [derived workspace](../architecture/2026-12-03-plugin-derived-workspaces.md) identity, session references and reservations in the host. Let the Git plugin declare which settings appear here, discover repositories and checkouts, describe branches and interpret Git metadata. Keep existing setting keys.
+3. Restrict batch release to the safe environment IDs in the displayed snapshot and recheck references and risks under reservation. Explain that [ordinary Git cleanup](./2026-12-03-git-github-plugins.md) can remove ignored files. Offer removal only for empty, unregistered directories matching the generated layout under the default root. Require confirmation for those directories and unused repositories. Protect linked checkouts and in-progress clones. Warn about local-only work before removing a clone.
 4. Schedule retention through JobManager. Default to off, with 7, 14, 30 or 90 days available. Require explicit support from the active provisioner. Preserve ignored files and skip uncertain activity. Invalidate pending admissions on policy changes or shutdown and drain in-flight work. Show failed preference writes.
 5. Register lifecycle (`AgentWorkspaceProvisioner`), workspace storage (`AgentWorkspaceStorageProvider`) and repository storage (`AgentRepositoryStorageProvider`) independently. Preserve the lifecycle protocol and existing disk paths. The host aggregates roots and usage by plugin and provider identity, displays provider descriptions and rejects missing or ambiguous ownership at removal. Git owns discovery, risk checks, linked worktrees, clone locking and physical removal.
 6. Purging one or many sessions and deleting a workspace only detach references. Keep the environment record and directory after the last reference disappears. This supersedes immediate reclamation in the derived workspace design. Explicitly confirmed release remains available. Manual batches and scheduled jobs share candidate validation and use `WorkspaceEnvironmentService.release` for the final checks under lock. With automatic cleanup off there is no implicit release. With it on, retention and safety checks must both pass.
@@ -51,15 +51,15 @@ A provider must identify its own resources and be able to check them again befor
 
 Existing environment IDs, paths, preference keys and provisioning calls remain valid. Storage discovery is optional. Plugins can add either storage capability independently. Existing directories stay in place. Users who previously relied on immediate reclamation can release selected environments manually or enable retention.
 
-## Acceptance criteria
-
-- AC1 — Clearing application cache preserves nested managed work and reports skipped targets. A failed refresh does not restore cleared sizes. (verification: unit, renderer)
-- AC2 — Opening the overview defers detailed inventory. Users can inspect environments and repositories and edit plugin-declared settings with existing values. (verification: unit, renderer)
-- AC3 — Batch release cannot add candidates beyond the displayed set. Manual removals respect live references, clone staging and linked worktrees, and disclose local file risks. (verification: unit, renderer)
-- AC4 — Retention skips unsupported providers, ignored files and recent work. A policy change during the final scan prevents release. A failed save is visible. (verification: unit, renderer)
-- AC5 — Workspace plugins can operate without repository support. All providers contribute roots. Registration order, stale or mismatched ownership cannot route a deletion to another provider. (verification: unit)
-- AC6 — Single and bulk session purges and workspace deletion preserve the last detached worktree until explicit release or an eligible scheduled sweep. (verification: database, unit)
-
-## Risks
+## Consequences
 
 Git and the host update independently. Missing capabilities reduce available operations. Filesystem scans cannot freeze external writers. The last policy check precedes destructive dispatch and cannot undo a command already running.
+
+## Verification
+
+- AC1 — `CacheCleanupService.test.ts` preserves a nested checkout registered after the size scan. `LocalStorageSettings.test.tsx` keeps the cleared size unavailable when refresh fails.
+- AC2 — `LocalStorageService.test.ts` and `LocalStorageSettings.test.tsx` defer detailed inventory until the user opens it. `PluginSurfaceSlots.test.tsx` verifies field placement independently of key prefixes.
+- AC3 — `LocalStorageSettings.test.tsx` sends only confirmed IDs. `WorkspaceEnvironmentService.test.ts`, `clone.test.ts` and `repositoryStorageProvider.test.ts` cover live claims, clone staging, linked worktrees and local files added after listing.
+- AC4 — `WorkspaceEnvironmentService.test.ts` and `worktreeProvisioner.test.ts` reject unsupported or risky releases. `LocalStorageService.test.ts` detects edits and policy changes during the scan. `WorkspaceEnvironmentRetentionService.test.ts` checks shutdown. `LocalStorageSettings.test.tsx` reports failed saves.
+- AC5 — `LocalStorageService.test.ts` covers reversed registration order, multiple roots, ambiguous ownership and cross-provider rejection. `workspaceStorageProvider.test.ts` exercises an environment provider alone.
+- AC6 — `WorkspaceEnvironmentService.test.ts` and `AgentJobsService.test.ts` verify retention after trash purge, expiry, Agent deletion, workspace deletion and task session removal. Detaching a session updates activity in the same transaction to provide a full retention period.
