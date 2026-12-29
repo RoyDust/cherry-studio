@@ -44,7 +44,9 @@ import type { AgentTaskEventPartData, RuntimeStatusPartData } from '@shared/data
 import type { ReasoningEffortOption } from '@shared/types/aiSdk'
 
 import type { LocalLaunchTarget } from '../agentSession/localContext'
+import type { AttachedLocalSkillDescriptor } from '../mcp/servers/localAgentSkillsServer'
 import type { RuntimeForkInput, RuntimeForkResult } from './fork'
+import type { LocalAgentSkillMountResult } from './localAgentSkillMount'
 import type { RuntimeWorkspaceRelocation } from './workspaceRelocation'
 
 export interface UnavailableNativeContext {
@@ -163,7 +165,13 @@ export interface AgentRuntimeConnectInput {
 export interface LocalRuntimeConnectInput extends AgentRuntimeConnectInput {
   localTarget: LocalLaunchTarget
   systemPrompt?: string | { mode: 'append' | 'override'; text: string }
+  allowSystemPromptFallback?: boolean
   additionalDirectories?: readonly string[]
+  attachedSkills?: readonly AttachedLocalSkillDescriptor[]
+  localSkillMount?: LocalAgentSkillMountResult
+  useSkillBridge?: boolean
+  profileSignature?: string
+  profileSignatureWithoutFact?: string
 }
 
 export interface AgentRuntimeUserInput {
