@@ -78,6 +78,11 @@ connection and its native resume ID, even if the original connect is still
 pending. The first message locks the Agent and directory. Missing project
 directories fail explicitly.
 
+In the managed directory, local Claude Code and OpenCode skip project configuration
+so they cannot discover Cherry's shared `Agents/.claude/skills` mirror as project
+skills. Interactive sessions still load user-level skills and the skills attached
+to the Agent. Choosing an existing project preserves the CLI's project discovery.
+
 Local Code Mate tasks use `agent_list` and `agent_delegate`. Startup removes retired
 shell wrappers only when the installed skills are app-owned. User-owned copies
 are preserved. The Code Mate plugin lists the conditional CLI skills installed
